@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.1](https://github.com/kontourai/plumb/compare/v0.3.0...v0.3.1) (2026-12-25)
+
+
+### Bug Fixes
+
+* **incident:** prioritize failing step errors over post-job cleanup in GitHub log tails ([#52](https://github.com/kontourai/plumb/issues/52)) ([8da61e8](https://github.com/kontourai/plumb/commit/8da61e8ac7a481804c4fa377f32249e0f067dd8c))
+
 ## [0.3.0](https://github.com/kontourai/plumb/compare/v0.2.0...v0.3.0) (2026-12-25)
 
 
