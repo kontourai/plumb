@@ -27,6 +27,7 @@ export {
   createCiIncident,
   deriveEpisodeKey,
   extractCiIncidentFromText,
+  extractFailedLogExcerpt,
   extractPrNumber,
   formatCiIncidentMarker,
   parseCiIncident,
