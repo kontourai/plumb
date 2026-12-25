@@ -278,6 +278,7 @@ import {
   createCiIncident,
   deriveEpisodeKey,
   extractCiIncidentFromText,
+  extractFailedLogExcerpt,
   formatCiIncidentMarker,
   parseCiIncident,
 } from "@kontourai/plumb/incident";
@@ -295,10 +296,17 @@ import {
   markers with angle brackets escaped so arbitrary logs cannot break HTML
   comments. `extractCiIncidentFromText` returns `null` when no valid bounded
   marker is present.
+- `extractFailedLogExcerpt(rawLog, maxBytes)`: extracts a bounded UTF-8 failure
+  excerpt from a job log, stripping trailing GitHub Actions post-job cleanup
+  sections (`##[group]Post ...`, `Post job cleanup.`, `Complete job`,
+  `Cleaning up orphan processes`), prioritizing the last `##[error]` region
+  with preceding context through the end of the failing step, and falling back
+  to the trailing `maxBytes` when no GitHub Actions markers are present.
 - `collectGitHubCiIncident({ repository, runId, token?, fetch?, apiBaseUrl?, maxLogTailBytes? })`:
-  collects workflow run metadata, failed jobs/steps, streaming bounded log tails
-  (without forwarding `Authorization` across redirects and redacting `token`),
-  last green SHA on the same branch and workflow, and `lastGreenSha...headSha`
+  collects workflow run metadata, failed jobs/steps, streaming bounded log
+  excerpts via `extractFailedLogExcerpt` over a bounded sliding window (without
+  forwarding `Authorization` across redirects and redacting `token`), last
+  green SHA on the same branch and workflow, and `lastGreenSha...headSha`
   suspect commits with extracted PR numbers.
 
 ### Incident leases and escalation (`@kontourai/plumb/lease`)

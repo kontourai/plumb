@@ -14,7 +14,13 @@ const MAX_PATH_TEXT = 512;
 const MAX_URL_TEXT = 1_024;
 const MAX_API_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_LOG_DOWNLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_LOG_ANALYSIS_WINDOW_BYTES = 512 * 1024;
 const MAX_MARKER_SCAN_OCCURRENCES = 16;
+const ERROR_CONTEXT_BEFORE_LINES = 20;
+const ERROR_CONTEXT_AFTER_LINES = 40;
+const MAX_ANCHOR_ERROR_LOOKBACK_LINES = 60;
+
+const GHA_TIMESTAMP_PREFIX = /^\uFEFF?(?:\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z\s+)?/;
 
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
 const SHA_PATTERN = /^[0-9a-fA-F]{7,64}$/;
@@ -177,6 +183,173 @@ function truncateUtf8Tail(text: string, maxBytes: number): string {
   let start = buffer.length - maxBytes;
   while (start < buffer.length && (buffer[start]! & 0xc0) === 0x80) start += 1;
   return buffer.subarray(start).toString("utf8");
+}
+
+/** Keeps the first `maxBytes` UTF-8 bytes without splitting a multi-byte character. */
+function truncateUtf8Head(text: string, maxBytes: number): string {
+  const cleaned = text.replaceAll("\0", "");
+  if (maxBytes <= 0) return "";
+  const buffer = Buffer.from(cleaned, "utf8");
+  if (buffer.length <= maxBytes) return cleaned;
+  let end = maxBytes;
+  if ((buffer[end]! & 0xc0) === 0x80) {
+    while (end > 0 && (buffer[end - 1]! & 0xc0) === 0x80) end -= 1;
+    if (end > 0) end -= 1;
+  }
+  return buffer.subarray(0, end).toString("utf8");
+}
+
+function stripGhaLinePrefix(line: string): string {
+  return line.replace(GHA_TIMESTAMP_PREFIX, "").trimStart();
+}
+
+function isPostJobCleanupLine(stripped: string): boolean {
+  return (
+    /^##\[group\]Post\b/i.test(stripped) ||
+    /^Post job cleanup\.?$/i.test(stripped) ||
+    /^(?:##\[group\])?Complete job\.?$/i.test(stripped) ||
+    /^Cleaning up orphan processes\.?$/i.test(stripped)
+  );
+}
+
+function isStepStartLine(stripped: string): boolean {
+  return /^##\[group\]Run\b/i.test(stripped);
+}
+
+function isGhaErrorLine(stripped: string): boolean {
+  return /^##\[error\]/i.test(stripped);
+}
+
+function isGenericExitCodeErrorLine(stripped: string): boolean {
+  return /^##\[error\]Process completed with exit code\b/i.test(stripped);
+}
+
+/**
+ * Extracts a bounded UTF-8 failure excerpt from a job log.
+ *
+ * For GitHub Actions logs, strips trailing post-job cleanup sections when
+ * earlier output exists and prioritizes the last `##[error]` region (with
+ * preceding context and lines through the end of the failing step). Falls back
+ * to the trailing `maxBytes` when no GitHub Actions markers are present.
+ */
+export function extractFailedLogExcerpt(rawLog: string, maxBytes: number): string {
+  const cleaned = rawLog.replaceAll("\0", "");
+  if (!cleaned || maxBytes <= 0) return "";
+
+  const lines = cleaned.split(/\r?\n/);
+  const stripped = lines.map(stripGhaLinePrefix);
+
+  const cleanupStart = stripped.findIndex(isPostJobCleanupLine);
+  let hasErrorBeforeCleanup = false;
+  let hasErrorAtOrAfterCleanup = false;
+  for (let i = 0; i < stripped.length; i += 1) {
+    if (!isGhaErrorLine(stripped[i]!)) continue;
+    if (cleanupStart >= 0 && i >= cleanupStart) {
+      hasErrorAtOrAfterCleanup = true;
+    } else {
+      hasErrorBeforeCleanup = true;
+    }
+  }
+
+  // Strip trailing post-job cleanup unless the only error occurred inside cleanup itself
+  // or there is no meaningful output before cleanup started.
+  const hasContentBeforeCleanup =
+    cleanupStart > 0 && lines.slice(0, cleanupStart).some((line) => line.trim().length > 0);
+  const stripCleanup =
+    cleanupStart > 0 &&
+    hasContentBeforeCleanup &&
+    (hasErrorBeforeCleanup || !hasErrorAtOrAfterCleanup);
+
+  const workLines = stripCleanup ? lines.slice(0, cleanupStart) : lines;
+  const workStripped = stripCleanup ? stripped.slice(0, cleanupStart) : stripped;
+
+  let lastErrorIndex = -1;
+  for (let i = workStripped.length - 1; i >= 0; i -= 1) {
+    if (isGhaErrorLine(workStripped[i]!)) {
+      lastErrorIndex = i;
+      break;
+    }
+  }
+
+  if (lastErrorIndex < 0) {
+    if (!stripCleanup) {
+      return truncateUtf8Tail(cleaned, maxBytes);
+    }
+    let end = workLines.length;
+    while (end > 0 && workLines[end - 1]!.trim().length === 0) end -= 1;
+    return truncateUtf8Tail(workLines.slice(0, end).join("\n"), maxBytes);
+  }
+
+  // Locate the enclosing failing step boundaries around `lastErrorIndex`.
+  let stepStart = 0;
+  for (let i = lastErrorIndex - 1; i >= 0; i -= 1) {
+    if (isStepStartLine(workStripped[i]!) || isPostJobCleanupLine(workStripped[i]!)) {
+      stepStart = i;
+      break;
+    }
+  }
+
+  let stepEnd = workLines.length - 1;
+  for (let i = lastErrorIndex + 1; i < workLines.length; i += 1) {
+    if (isStepStartLine(workStripped[i]!) || isPostJobCleanupLine(workStripped[i]!)) {
+      stepEnd = i - 1;
+      break;
+    }
+  }
+  while (stepEnd > lastErrorIndex && workLines[stepEnd]!.trim().length === 0) {
+    stepEnd -= 1;
+  }
+
+  // If the last error is the generic runner exit-code footer, anchor on the
+  // most recent substantive `##[error]` within the same step so the assertion
+  // or root error message is prioritized alongside the exit-code line.
+  let anchorErrorIndex = lastErrorIndex;
+  if (isGenericExitCodeErrorLine(workStripped[lastErrorIndex]!)) {
+    const lookbackFloor = Math.max(stepStart, lastErrorIndex - MAX_ANCHOR_ERROR_LOOKBACK_LINES);
+    for (let i = lastErrorIndex - 1; i >= lookbackFloor; i -= 1) {
+      if (isGhaErrorLine(workStripped[i]!) && !isGenericExitCodeErrorLine(workStripped[i]!)) {
+        anchorErrorIndex = i;
+        break;
+      }
+    }
+  }
+
+  const contextStart = Math.max(stepStart, anchorErrorIndex - ERROR_CONTEXT_BEFORE_LINES);
+  const contextEnd = Math.min(stepEnd, lastErrorIndex + ERROR_CONTEXT_AFTER_LINES);
+
+  const fullRegion = workLines.slice(contextStart, contextEnd + 1).join("\n");
+  if (Buffer.byteLength(fullRegion, "utf8") <= maxBytes) {
+    return fullRegion;
+  }
+
+  // Fit within `maxBytes` while guaranteeing the anchored error line survives.
+  const anchorLine = workLines[anchorErrorIndex]!;
+  if (Buffer.byteLength(anchorLine, "utf8") >= maxBytes) {
+    return truncateUtf8Head(anchorLine, maxBytes);
+  }
+
+  const selected: string[] = [anchorLine];
+  let usedBytes = Buffer.byteLength(anchorLine, "utf8");
+
+  for (let i = anchorErrorIndex + 1; i <= contextEnd; i += 1) {
+    const line = workLines[i]!;
+    const addedBytes = 1 + Buffer.byteLength(line, "utf8");
+    if (usedBytes + addedBytes > maxBytes) break;
+    selected.push(line);
+    usedBytes += addedBytes;
+  }
+
+  const prefix: string[] = [];
+  for (let i = anchorErrorIndex - 1; i >= contextStart; i -= 1) {
+    const line = workLines[i]!;
+    const addedBytes = 1 + Buffer.byteLength(line, "utf8");
+    if (usedBytes + addedBytes > maxBytes) break;
+    prefix.push(line);
+    usedBytes += addedBytes;
+  }
+  prefix.reverse();
+
+  return [...prefix, ...selected].join("\n");
 }
 
 function redactSecret(text: string, secret: string | undefined): string {
@@ -478,14 +651,19 @@ async function readBoundedText(response: Response, maxBytes: number): Promise<st
   return text;
 }
 
-async function readBoundedTail(response: Response, maxTailBytes: number, maxDownloadBytes: number): Promise<string> {
-  if (maxTailBytes <= 0) {
+async function readBoundedWindow(
+  response: Response,
+  windowBytes: number,
+  maxDownloadBytes: number,
+): Promise<string> {
+  if (windowBytes <= 0) {
     await response.body?.cancel().catch(() => {});
     return "";
   }
   if (response.body && typeof response.body.getReader === "function") {
     const reader = response.body.getReader();
-    let tail = Buffer.alloc(0);
+    const chunks: Buffer[] = [];
+    let bufferedBytes = 0;
     let downloaded = 0;
     try {
       while (true) {
@@ -499,12 +677,25 @@ async function readBoundedTail(response: Response, maxTailBytes: number, maxDown
         }
         const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
         downloaded += slice.byteLength;
-        const chunk = Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength);
-        if (chunk.length >= maxTailBytes) {
-          tail = chunk.subarray(chunk.length - maxTailBytes);
+        if (slice.byteLength >= windowBytes) {
+          chunks.length = 0;
+          chunks.push(Buffer.from(slice.subarray(slice.byteLength - windowBytes)));
+          bufferedBytes = windowBytes;
         } else {
-          const combined = Buffer.concat([tail, chunk]);
-          tail = combined.length > maxTailBytes ? combined.subarray(combined.length - maxTailBytes) : combined;
+          const chunk = Buffer.from(slice);
+          chunks.push(chunk);
+          bufferedBytes += chunk.length;
+          while (bufferedBytes > windowBytes && chunks.length > 0) {
+            const overflow = bufferedBytes - windowBytes;
+            const head = chunks[0]!;
+            if (head.length <= overflow) {
+              chunks.shift();
+              bufferedBytes -= head.length;
+            } else {
+              chunks[0] = head.subarray(overflow);
+              bufferedBytes -= overflow;
+            }
+          }
         }
         if (downloaded >= maxDownloadBytes) {
           await reader.cancel().catch(() => {});
@@ -514,12 +705,13 @@ async function readBoundedTail(response: Response, maxTailBytes: number, maxDown
     } finally {
       reader.releaseLock();
     }
+    const tail = chunks.length === 1 ? chunks[0]! : Buffer.concat(chunks, bufferedBytes);
     let start = 0;
     while (start < tail.length && (tail[start]! & 0xc0) === 0x80) start += 1;
     return tail.subarray(start).toString("utf8");
   }
   const raw = await response.text();
-  return truncateUtf8Tail(raw, maxTailBytes);
+  return truncateUtf8Tail(raw, windowBytes);
 }
 
 function githubHeaders(token: string | undefined): Record<string, string> {
@@ -628,8 +820,10 @@ async function fetchJobLogTail(
     await finalResponse.body?.cancel().catch(() => {});
     return "";
   }
-  const tail = await readBoundedTail(finalResponse, maxTailBytes, MAX_LOG_DOWNLOAD_BYTES);
-  return redactSecret(tail, token);
+  const analysisWindowBytes = Math.max(maxTailBytes, MAX_LOG_ANALYSIS_WINDOW_BYTES);
+  const rawWindow = await readBoundedWindow(finalResponse, analysisWindowBytes, MAX_LOG_DOWNLOAD_BYTES);
+  const redacted = redactSecret(rawWindow, token);
+  return extractFailedLogExcerpt(redacted, maxTailBytes);
 }
 
 export async function collectGitHubCiIncident(options: CollectGitHubCiIncidentOptions): Promise<CiIncident> {
