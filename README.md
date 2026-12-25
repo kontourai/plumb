@@ -136,6 +136,35 @@ than from cron, [`systemd/plumb-checks.service`](systemd/plumb-checks.service)
 and [`systemd/plumb-checks.timer`](systemd/plumb-checks.timer) are ready-made
 units.
 
+## CI incidents and worker leases
+
+Beyond scheduled deployment checks, Plumb supports portable, host-agnostic
+GitHub CI incidents (`ci-incident/v1`) and pluggable TTL-bounded claim leases so
+any repository can self-heal a broken `main` branch either headlessly in GitHub
+Actions or via a local worker claiming the lease:
+
+```bash
+# Collect a bounded incident snapshot from a failing workflow run
+npx @kontourai/plumb incident collect \
+  --repo owner/repo \
+  --run-id "$GITHUB_RUN_ID" \
+  --out incident.json
+
+# Claim a lease or run the guarded confirm -> claim -> execute/fallback flow
+npx @kontourai/plumb incident escalate \
+  --incident incident.json \
+  --worker-id "gha-${GITHUB_RUN_ID}" \
+  --store github \
+  --confirm-cmd './scripts/repro-ci.sh' \
+  --exec-cmd './scripts/repair-ci.sh'
+```
+
+`plumb incident` commands do not require `PLUMB_CONFIG` and have zero runtime
+dependencies. With `--store github`, Plumb maintains one durable tracking issue
+per `episodeKey`, embeds the `ci-incident/v1` marker, coordinates lease claims,
+heartbeats, and releases via structured comments with conflict detection, and
+closes the issue when an outcome is recorded as `verified-green`.
+
 ## Programmatic API
 
 For check observations without deployment configuration or escalation, use
@@ -144,6 +173,31 @@ Plumb records bounded findings and subject/file digests, confirms current basis,
 and summarizes explicitly required checks. Missing output or uncertain basis
 cannot pass. See [shared check observations](docs/shared-checks.md) for the
 contract and integration boundaries.
+
+For portable GitHub CI incident collection and pluggable lease stores without
+deployment configuration, use `@kontourai/plumb/incident` and
+`@kontourai/plumb/lease` (also re-exported from `@kontourai/plumb`):
+
+```ts
+import { collectGitHubCiIncident } from "@kontourai/plumb/incident";
+import { GitHubIssueLeaseStore, escalateCiIncident } from "@kontourai/plumb/lease";
+
+const incident = await collectGitHubCiIncident({
+  repository: "owner/repo",
+  runId: Number(process.env.GITHUB_RUN_ID),
+  token: process.env.GITHUB_TOKEN,
+});
+const leaseStore = new GitHubIssueLeaseStore({
+  repository: incident.repository,
+  token: process.env.GITHUB_TOKEN!,
+});
+await escalateCiIncident(incident, {
+  leaseStore,
+  workerId: "gha-worker",
+  workerKind: "github-actions",
+  executor: async (inc, lease) => ({ outcome: "fix-proposed", summary: `Opened repair PR for ${inc.headSha}` }),
+});
+```
 
 ```ts
 import { escalate, loadConfig, run } from "@kontourai/plumb";

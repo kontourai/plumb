@@ -130,6 +130,29 @@ Give each failure mode its own context name so they do not share a cooldown.
 [`examples/job-with-escalation.sh`](../examples/job-with-escalation.sh) shows a
 cron job with two independently guarded steps.
 
+## Self-heal CI incidents from GitHub Actions
+
+To collect a failing workflow run and coordinate a repair lease directly from
+GitHub Actions (without `PLUMB_CONFIG` or any external host):
+
+```bash
+npx @kontourai/plumb incident collect \
+  --repo "$GITHUB_REPOSITORY" \
+  --run-id "$GITHUB_RUN_ID" \
+  --out incident.json
+
+npx @kontourai/plumb incident escalate \
+  --incident incident.json \
+  --worker-id "gha-${GITHUB_RUN_ID}" \
+  --store github \
+  --exec-cmd './scripts/repair-ci.sh'
+```
+
+`GITHUB_TOKEN` (or `GH_TOKEN`) is read from the environment automatically. A
+local worker can claim the same episode via `plumb incident claim --store github`
+before the CI fallback runs. See
+[CI incidents and worker leases](concepts.md#ci-incidents-and-worker-leases).
+
 ## Next steps
 
 - [Concepts](concepts.md) explains the guards that keep the agent from running

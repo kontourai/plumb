@@ -24,6 +24,14 @@
     "./checks": {
       "types": "./dist/src/checks.d.ts",
       "default": "./dist/src/checks.js"
+    },
+    "./incident": {
+      "types": "./dist/src/incident.d.ts",
+      "default": "./dist/src/incident.js"
+    },
+    "./lease": {
+      "types": "./dist/src/lease.d.ts",
+      "default": "./dist/src/lease.js"
     }
   },
   "bin": {

@@ -1,0 +1,816 @@
+import { createHash } from "node:crypto";
+
+export const CI_INCIDENT_SCHEMA_VERSION = "ci-incident/v1" as const;
+export const DEFAULT_MAX_LOG_TAIL_BYTES = 4_096;
+export const MAX_LOG_TAIL_BYTES = 16_384;
+export const MAX_FAILED_JOBS = 20;
+export const MAX_FAILED_STEPS_PER_JOB = 32;
+export const MAX_SUSPECT_COMMITS = 50;
+export const MAX_INCIDENT_JSON_BYTES = 48 * 1024;
+export const MAX_MARKER_BYTES = 60 * 1024;
+
+const MAX_SHORT_TEXT = 256;
+const MAX_PATH_TEXT = 512;
+const MAX_URL_TEXT = 1_024;
+const MAX_API_JSON_BYTES = 4 * 1024 * 1024;
+const MAX_LOG_DOWNLOAD_BYTES = 16 * 1024 * 1024;
+const MAX_MARKER_SCAN_OCCURRENCES = 16;
+
+const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
+const SHA_PATTERN = /^[0-9a-fA-F]{7,64}$/;
+const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "startup_failure"]);
+
+const MARKER_PREFIX = "<!-- plumb:ci-incident/v1 ";
+const MARKER_SUFFIX = " -->";
+
+export interface CiFailedJob {
+  readonly id: number;
+  readonly name: string;
+  readonly conclusion: string;
+  readonly failedSteps: readonly string[];
+  readonly logTail: string;
+}
+
+export interface CiSuspectCommit {
+  readonly sha: string;
+  readonly subject: string;
+  readonly prNumber?: number;
+}
+
+export interface CiIncident {
+  readonly schemaVersion: typeof CI_INCIDENT_SCHEMA_VERSION;
+  readonly id: string;
+  readonly episodeKey: string;
+  readonly repository: string;
+  readonly branch: string;
+  readonly headSha: string;
+  readonly lastGreenSha: string | null;
+  readonly workflowName: string;
+  readonly workflowPath: string;
+  readonly runId: number;
+  readonly runAttempt: number;
+  readonly runUrl: string;
+  readonly failedJobs: readonly CiFailedJob[];
+  readonly suspectCommits: readonly CiSuspectCommit[];
+  readonly createdAt: string;
+}
+
+export interface CreateCiIncidentInput {
+  readonly id?: string;
+  readonly episodeKey?: string;
+  readonly repository: string;
+  readonly branch: string;
+  readonly headSha: string;
+  readonly lastGreenSha?: string | null;
+  readonly workflowName: string;
+  readonly workflowPath: string;
+  readonly runId: number;
+  readonly runAttempt?: number;
+  readonly runUrl: string;
+  readonly failedJobs: readonly {
+    readonly id: number;
+    readonly name: string;
+    readonly conclusion: string;
+    readonly failedSteps: readonly string[];
+    readonly logTail: string;
+  }[];
+  readonly suspectCommits: readonly {
+    readonly sha: string;
+    readonly subject: string;
+    readonly prNumber?: number;
+  }[];
+  readonly createdAt?: string | Date;
+  readonly maxLogTailBytes?: number;
+}
+
+export interface CollectGitHubCiIncidentOptions {
+  readonly repository: string;
+  readonly runId: number;
+  readonly token?: string;
+  readonly fetch?: typeof globalThis.fetch;
+  readonly apiBaseUrl?: string;
+  readonly maxLogTailBytes?: number;
+  readonly maxFailedJobs?: number;
+  readonly maxSuspectCommits?: number;
+  readonly createdAt?: string | Date;
+  readonly episodeKey?: string;
+}
+
+function deepFreeze<T>(value: T): T {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) deepFreeze(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+
+function assertSingleLineText(value: unknown, field: string, maxLength: number): string {
+  if (typeof value !== "string") throw new Error(`${field} must be a string`);
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength || /[\0\r\n]/.test(trimmed)) {
+    throw new Error(`${field} must be a non-empty single-line string of at most ${maxLength} characters`);
+  }
+  return trimmed;
+}
+
+function assertRepository(value: unknown): string {
+  const repository = assertSingleLineText(value, "repository", MAX_SHORT_TEXT);
+  if (!REPO_PATTERN.test(repository)) {
+    throw new Error(`repository must be in "owner/repo" format, got ${JSON.stringify(repository)}`);
+  }
+  const [owner, repo] = repository.split("/");
+  if (owner === "." || owner === ".." || repo === "." || repo === "..") {
+    throw new Error(`repository contains invalid path segment: ${JSON.stringify(repository)}`);
+  }
+  return repository;
+}
+
+function assertSha(value: unknown, field: string): string {
+  if (typeof value !== "string" || !SHA_PATTERN.test(value)) {
+    throw new Error(`${field} must be a 7-64 character hexadecimal Git SHA`);
+  }
+  return value.toLowerCase();
+}
+
+function assertPositiveInteger(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1) {
+    throw new Error(`${field} must be a positive integer`);
+  }
+  return value;
+}
+
+function assertHttpUrl(value: unknown, field: string): string {
+  const raw = assertSingleLineText(value, field, MAX_URL_TEXT);
+  let parsed: URL;
+  try {
+    parsed = new URL(raw);
+  } catch {
+    throw new Error(`${field} must be a valid http(s) URL`);
+  }
+  if ((parsed.protocol !== "https:" && parsed.protocol !== "http:") || parsed.username || parsed.password) {
+    throw new Error(`${field} must be a valid credential-free http(s) URL`);
+  }
+  return raw;
+}
+
+function assertIsoTimestamp(value: unknown, field: string): string {
+  const text = value instanceof Date ? value.toISOString() : assertSingleLineText(value, field, 64);
+  const millis = Date.parse(text);
+  if (!Number.isFinite(millis)) {
+    throw new Error(`${field} must be a valid ISO-8601 timestamp`);
+  }
+  return new Date(millis).toISOString();
+}
+
+function sanitizeTextForJson(value: string, maxLength: number): string {
+  const singleLine = value.replace(/[\0\r\n]+/g, " ").trim();
+  if (singleLine.length <= maxLength) return singleLine;
+  return singleLine.slice(0, maxLength);
+}
+
+/** Keeps the last `maxBytes` UTF-8 bytes without splitting a multi-byte character. */
+function truncateUtf8Tail(text: string, maxBytes: number): string {
+  const cleaned = text.replaceAll("\0", "");
+  if (maxBytes <= 0) return "";
+  const buffer = Buffer.from(cleaned, "utf8");
+  if (buffer.length <= maxBytes) return cleaned;
+  let start = buffer.length - maxBytes;
+  while (start < buffer.length && (buffer[start]! & 0xc0) === 0x80) start += 1;
+  return buffer.subarray(start).toString("utf8");
+}
+
+function redactSecret(text: string, secret: string | undefined): string {
+  if (!secret || secret.length < 4) return text;
+  return text.replaceAll(secret, "[REDACTED]");
+}
+
+export function extractPrNumber(subject: string): number | undefined {
+  const squash = /\(#([1-9][0-9]*)\)/.exec(subject);
+  if (squash) {
+    const parsed = Number(squash[1]);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  const merge = /^Merge pull request #([1-9][0-9]*)\b/.exec(subject);
+  if (merge) {
+    const parsed = Number(merge[1]);
+    if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  }
+  return undefined;
+}
+
+export function deriveEpisodeKey(input: {
+  readonly repository: string;
+  readonly branch: string;
+  readonly workflowPath: string;
+  readonly lastGreenSha?: string | null;
+  readonly headSha?: string;
+}): string {
+  const repository = assertRepository(input.repository);
+  const branch = assertSingleLineText(input.branch, "branch", MAX_SHORT_TEXT);
+  const workflowPath = assertSingleLineText(input.workflowPath, "workflowPath", MAX_PATH_TEXT);
+  const anchor = input.lastGreenSha
+    ? assertSha(input.lastGreenSha, "lastGreenSha").slice(0, 12)
+    : "initial";
+  const raw = `${repository}:${branch}:${workflowPath}:${anchor}`;
+  if (raw.length <= 160) return raw;
+  const digest = createHash("sha256")
+    .update(`${repository}\0${branch}\0${workflowPath}\0${anchor}`, "utf8")
+    .digest("hex")
+    .slice(0, 24);
+  return `${repository}:${anchor}:${digest}`;
+}
+
+function validateAndBuildIncident(
+  candidate: Record<string, unknown>,
+  options: { truncateLogs: boolean; maxLogTailBytes: number },
+): CiIncident {
+  if (candidate.schemaVersion !== CI_INCIDENT_SCHEMA_VERSION) {
+    throw new Error(`Unsupported CI incident schemaVersion: ${JSON.stringify(candidate.schemaVersion)}`);
+  }
+  const repository = assertRepository(candidate.repository);
+  const branch = assertSingleLineText(candidate.branch, "branch", MAX_SHORT_TEXT);
+  const headSha = assertSha(candidate.headSha, "headSha");
+  const lastGreenSha =
+    candidate.lastGreenSha === null || candidate.lastGreenSha === undefined
+      ? null
+      : assertSha(candidate.lastGreenSha, "lastGreenSha");
+  const workflowName = assertSingleLineText(candidate.workflowName, "workflowName", MAX_SHORT_TEXT);
+  const workflowPath = assertSingleLineText(candidate.workflowPath, "workflowPath", MAX_PATH_TEXT);
+  const runId = assertPositiveInteger(candidate.runId, "runId");
+  const runAttempt = assertPositiveInteger(candidate.runAttempt, "runAttempt");
+  const runUrl = assertHttpUrl(candidate.runUrl, "runUrl");
+  const id = assertSingleLineText(candidate.id, "id", MAX_SHORT_TEXT);
+  const episodeKey = assertSingleLineText(candidate.episodeKey, "episodeKey", MAX_SHORT_TEXT);
+  const createdAt = assertIsoTimestamp(candidate.createdAt, "createdAt");
+
+  if (!Array.isArray(candidate.failedJobs)) {
+    throw new Error("failedJobs must be an array");
+  }
+  if (candidate.failedJobs.length > MAX_FAILED_JOBS) {
+    throw new Error(`failedJobs exceeds maximum of ${MAX_FAILED_JOBS}`);
+  }
+  const failedJobs: CiFailedJob[] = candidate.failedJobs.map((entry, index) => {
+    if (!entry || typeof entry !== "object") {
+      throw new Error(`failedJobs[${index}] must be an object`);
+    }
+    const job = entry as Record<string, unknown>;
+    const jobId = assertPositiveInteger(job.id, `failedJobs[${index}].id`);
+    const name = assertSingleLineText(job.name, `failedJobs[${index}].name`, MAX_SHORT_TEXT);
+    const conclusion = assertSingleLineText(job.conclusion, `failedJobs[${index}].conclusion`, 64);
+    if (!Array.isArray(job.failedSteps)) {
+      throw new Error(`failedJobs[${index}].failedSteps must be an array`);
+    }
+    if (job.failedSteps.length > MAX_FAILED_STEPS_PER_JOB) {
+      throw new Error(`failedJobs[${index}].failedSteps exceeds maximum of ${MAX_FAILED_STEPS_PER_JOB}`);
+    }
+    const failedSteps = job.failedSteps.map((step, stepIndex) =>
+      assertSingleLineText(step, `failedJobs[${index}].failedSteps[${stepIndex}]`, MAX_SHORT_TEXT),
+    );
+    if (typeof job.logTail !== "string" || job.logTail.includes("\0")) {
+      throw new Error(`failedJobs[${index}].logTail must be a string without NUL bytes`);
+    }
+    let logTail = job.logTail;
+    if (options.truncateLogs) {
+      logTail = truncateUtf8Tail(logTail, options.maxLogTailBytes);
+    } else if (Buffer.byteLength(logTail, "utf8") > MAX_LOG_TAIL_BYTES) {
+      throw new Error(`failedJobs[${index}].logTail exceeds ${MAX_LOG_TAIL_BYTES} bytes`);
+    }
+    return { id: jobId, name, conclusion, failedSteps, logTail };
+  });
+
+  if (!Array.isArray(candidate.suspectCommits)) {
+    throw new Error("suspectCommits must be an array");
+  }
+  if (candidate.suspectCommits.length > MAX_SUSPECT_COMMITS) {
+    throw new Error(`suspectCommits exceeds maximum of ${MAX_SUSPECT_COMMITS}`);
+  }
+  const suspectCommits: CiSuspectCommit[] = candidate.suspectCommits.map((entry, index) => {
+    if (!entry || typeof entry !== "object") {
+      throw new Error(`suspectCommits[${index}] must be an object`);
+    }
+    const commit = entry as Record<string, unknown>;
+    const sha = assertSha(commit.sha, `suspectCommits[${index}].sha`);
+    const subject = assertSingleLineText(commit.subject, `suspectCommits[${index}].subject`, MAX_SHORT_TEXT);
+    if (commit.prNumber !== undefined) {
+      const prNumber = assertPositiveInteger(commit.prNumber, `suspectCommits[${index}].prNumber`);
+      return { sha, subject, prNumber };
+    }
+    return { sha, subject };
+  });
+
+  const incident: CiIncident = {
+    schemaVersion: CI_INCIDENT_SCHEMA_VERSION,
+    id,
+    episodeKey,
+    repository,
+    branch,
+    headSha,
+    lastGreenSha,
+    workflowName,
+    workflowPath,
+    runId,
+    runAttempt,
+    runUrl,
+    failedJobs,
+    suspectCommits,
+    createdAt,
+  };
+
+  let serializedBytes = Buffer.byteLength(JSON.stringify(incident), "utf8");
+  if (serializedBytes > MAX_INCIDENT_JSON_BYTES) {
+    if (!options.truncateLogs || failedJobs.length === 0) {
+      throw new Error(`CI incident exceeds maximum serialized size of ${MAX_INCIDENT_JSON_BYTES} bytes`);
+    }
+    // Shrink log tails proportionally so the total incident fits cleanly within the hard cap.
+    const emptyLogsIncident: CiIncident = {
+      ...incident,
+      failedJobs: failedJobs.map((job) => ({ ...job, logTail: "" })),
+    };
+    const overheadBytes = Buffer.byteLength(JSON.stringify(emptyLogsIncident), "utf8");
+    if (overheadBytes >= MAX_INCIDENT_JSON_BYTES) {
+      throw new Error(`CI incident exceeds maximum serialized size of ${MAX_INCIDENT_JSON_BYTES} bytes`);
+    }
+    const perJobBudget = Math.floor((MAX_INCIDENT_JSON_BYTES - overheadBytes) / failedJobs.length / 2);
+    const boundedJobs = failedJobs.map((job) => ({
+      ...job,
+      logTail: truncateUtf8Tail(job.logTail, Math.max(0, perJobBudget)),
+    }));
+    const trimmed: CiIncident = { ...incident, failedJobs: boundedJobs };
+    serializedBytes = Buffer.byteLength(JSON.stringify(trimmed), "utf8");
+    if (serializedBytes > MAX_INCIDENT_JSON_BYTES) {
+      throw new Error(`CI incident exceeds maximum serialized size of ${MAX_INCIDENT_JSON_BYTES} bytes`);
+    }
+    return deepFreeze(trimmed);
+  }
+
+  return deepFreeze(incident);
+}
+
+export function createCiIncident(input: CreateCiIncidentInput): CiIncident {
+  if (!input || typeof input !== "object") {
+    throw new Error("CI incident input must be an object");
+  }
+  const maxLogTailBytes = input.maxLogTailBytes ?? DEFAULT_MAX_LOG_TAIL_BYTES;
+  if (!Number.isSafeInteger(maxLogTailBytes) || maxLogTailBytes < 0 || maxLogTailBytes > MAX_LOG_TAIL_BYTES) {
+    throw new Error(`maxLogTailBytes must be an integer between 0 and ${MAX_LOG_TAIL_BYTES}`);
+  }
+  const repository = assertRepository(input.repository);
+  const branch = assertSingleLineText(input.branch, "branch", MAX_SHORT_TEXT);
+  const headSha = assertSha(input.headSha, "headSha");
+  const lastGreenSha =
+    input.lastGreenSha === null || input.lastGreenSha === undefined
+      ? null
+      : assertSha(input.lastGreenSha, "lastGreenSha");
+  const workflowPath = assertSingleLineText(input.workflowPath, "workflowPath", MAX_PATH_TEXT);
+  const runId = assertPositiveInteger(input.runId, "runId");
+  const runAttempt = input.runAttempt === undefined ? 1 : assertPositiveInteger(input.runAttempt, "runAttempt");
+  const id = input.id ?? `ci:${repository}:${runId}:${runAttempt}`;
+  const episodeKey =
+    input.episodeKey ?? deriveEpisodeKey({ repository, branch, workflowPath, lastGreenSha, headSha });
+  const createdAt = input.createdAt ?? new Date().toISOString();
+
+  return validateAndBuildIncident(
+    {
+      schemaVersion: CI_INCIDENT_SCHEMA_VERSION,
+      id,
+      episodeKey,
+      repository,
+      branch,
+      headSha,
+      lastGreenSha,
+      workflowName: input.workflowName,
+      workflowPath,
+      runId,
+      runAttempt,
+      runUrl: input.runUrl,
+      failedJobs: input.failedJobs,
+      suspectCommits: input.suspectCommits,
+      createdAt,
+    },
+    { truncateLogs: true, maxLogTailBytes },
+  );
+}
+
+export function parseCiIncident(value: unknown): CiIncident {
+  let candidate: unknown = value;
+  if (typeof candidate === "string") {
+    if (Buffer.byteLength(candidate, "utf8") > MAX_MARKER_BYTES) {
+      throw new Error(`CI incident payload exceeds maximum size of ${MAX_MARKER_BYTES} bytes`);
+    }
+    try {
+      candidate = JSON.parse(candidate);
+    } catch {
+      throw new Error("CI incident JSON is malformed");
+    }
+  }
+  if (!candidate || typeof candidate !== "object" || Array.isArray(candidate)) {
+    throw new Error("CI incident must be an object");
+  }
+  return validateAndBuildIncident(candidate as Record<string, unknown>, {
+    truncateLogs: false,
+    maxLogTailBytes: MAX_LOG_TAIL_BYTES,
+  });
+}
+
+/** Escapes angle brackets so HTML comments can never terminate early or inject markup. */
+export function encodeMarkerJson(value: unknown): string {
+  return JSON.stringify(value)
+    .replaceAll("<", "\\u003c")
+    .replaceAll(">", "\\u003e");
+}
+
+export function formatCiIncidentMarker(incident: CiIncident): string {
+  const valid = parseCiIncident(incident);
+  const marker = `${MARKER_PREFIX}${encodeMarkerJson(valid)}${MARKER_SUFFIX}`;
+  if (Buffer.byteLength(marker, "utf8") > MAX_MARKER_BYTES) {
+    throw new Error(`CI incident marker exceeds maximum size of ${MAX_MARKER_BYTES} bytes`);
+  }
+  return marker;
+}
+
+export function extractCiIncidentFromText(text: string): CiIncident | null {
+  if (typeof text !== "string" || !text) return null;
+  let searchFrom = 0;
+  for (let count = 0; count < MAX_MARKER_SCAN_OCCURRENCES; count += 1) {
+    const start = text.indexOf(MARKER_PREFIX, searchFrom);
+    if (start < 0) return null;
+    const payloadStart = start + MARKER_PREFIX.length;
+    const end = text.indexOf(MARKER_SUFFIX, payloadStart);
+    if (end < 0) return null;
+    const payload = text.slice(payloadStart, end);
+    searchFrom = end + MARKER_SUFFIX.length;
+    if (Buffer.byteLength(payload, "utf8") > MAX_MARKER_BYTES) continue;
+    try {
+      return parseCiIncident(payload);
+    } catch {
+      // Ignore malformed or foreign marker blocks and keep scanning.
+    }
+  }
+  return null;
+}
+
+async function readBoundedText(response: Response, maxBytes: number): Promise<string> {
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Response body exceeded ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk.buffer, chunk.byteOffset, chunk.byteLength))).toString("utf8");
+  }
+  const text = await response.text();
+  if (Buffer.byteLength(text, "utf8") > maxBytes) {
+    throw new Error(`Response body exceeded ${maxBytes} bytes`);
+  }
+  return text;
+}
+
+async function readBoundedTail(response: Response, maxTailBytes: number, maxDownloadBytes: number): Promise<string> {
+  if (maxTailBytes <= 0) {
+    await response.body?.cancel().catch(() => {});
+    return "";
+  }
+  if (response.body && typeof response.body.getReader === "function") {
+    const reader = response.body.getReader();
+    let tail = Buffer.alloc(0);
+    let downloaded = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const remaining = maxDownloadBytes - downloaded;
+        if (remaining <= 0) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+        const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+        downloaded += slice.byteLength;
+        const chunk = Buffer.from(slice.buffer, slice.byteOffset, slice.byteLength);
+        if (chunk.length >= maxTailBytes) {
+          tail = chunk.subarray(chunk.length - maxTailBytes);
+        } else {
+          const combined = Buffer.concat([tail, chunk]);
+          tail = combined.length > maxTailBytes ? combined.subarray(combined.length - maxTailBytes) : combined;
+        }
+        if (downloaded >= maxDownloadBytes) {
+          await reader.cancel().catch(() => {});
+          break;
+        }
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    let start = 0;
+    while (start < tail.length && (tail[start]! & 0xc0) === 0x80) start += 1;
+    return tail.subarray(start).toString("utf8");
+  }
+  const raw = await response.text();
+  return truncateUtf8Tail(raw, maxTailBytes);
+}
+
+function githubHeaders(token: string | undefined): Record<string, string> {
+  const headers: Record<string, string> = {
+    Accept: "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+    "User-Agent": "@kontourai/plumb",
+  };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  return headers;
+}
+
+interface GitHubWorkflowRun {
+  id: number;
+  name?: string;
+  path?: string;
+  workflow_id?: number;
+  head_branch?: string;
+  head_sha?: string;
+  run_attempt?: number;
+  html_url?: string;
+  conclusion?: string | null;
+  created_at?: string;
+  head_commit?: {
+    id?: string;
+    message?: string;
+  } | null;
+}
+
+interface GitHubJobStep {
+  name?: string;
+  conclusion?: string | null;
+}
+
+interface GitHubJob {
+  id: number;
+  name?: string;
+  conclusion?: string | null;
+  steps?: GitHubJobStep[];
+}
+
+interface GitHubCompareCommit {
+  sha?: string;
+  commit?: {
+    message?: string;
+  };
+}
+
+async function fetchGitHubJson<T>(
+  fetchImpl: typeof globalThis.fetch,
+  url: string,
+  token: string | undefined,
+  label: string,
+): Promise<{ status: number; data?: T }> {
+  const response = await fetchImpl(url, { headers: githubHeaders(token) });
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {});
+    return { status: response.status };
+  }
+  const text = await readBoundedText(response, MAX_API_JSON_BYTES);
+  try {
+    return { status: response.status, data: JSON.parse(text) as T };
+  } catch {
+    throw new Error(`GitHub API returned invalid JSON for ${label}`);
+  }
+}
+
+async function fetchJobLogTail(
+  fetchImpl: typeof globalThis.fetch,
+  apiBaseUrl: string,
+  repository: string,
+  jobId: number,
+  token: string | undefined,
+  maxTailBytes: number,
+): Promise<string> {
+  if (maxTailBytes <= 0) return "";
+  const url = `${apiBaseUrl}/repos/${repository}/actions/jobs/${jobId}/logs`;
+  const response = await fetchImpl(url, {
+    headers: githubHeaders(token),
+    redirect: "manual",
+  });
+
+  let finalResponse = response;
+  if (response.status >= 300 && response.status < 400) {
+    const location = response.headers.get("location");
+    await response.body?.cancel().catch(() => {});
+    if (!location) return "";
+    let redirectUrl: URL;
+    let baseOrigin: string;
+    try {
+      redirectUrl = new URL(location, url);
+      baseOrigin = new URL(apiBaseUrl).origin;
+    } catch {
+      return "";
+    }
+    if (redirectUrl.protocol !== "https:" && redirectUrl.protocol !== "http:") return "";
+    const redirectHeaders: Record<string, string> = { "User-Agent": "@kontourai/plumb" };
+    // Never forward the GitHub API token to a different origin.
+    if (token && redirectUrl.origin === baseOrigin) {
+      redirectHeaders.Authorization = `Bearer ${token}`;
+    }
+    finalResponse = await fetchImpl(redirectUrl.toString(), { headers: redirectHeaders });
+  }
+
+  if (!finalResponse.ok) {
+    await finalResponse.body?.cancel().catch(() => {});
+    return "";
+  }
+  const tail = await readBoundedTail(finalResponse, maxTailBytes, MAX_LOG_DOWNLOAD_BYTES);
+  return redactSecret(tail, token);
+}
+
+export async function collectGitHubCiIncident(options: CollectGitHubCiIncidentOptions): Promise<CiIncident> {
+  if (!options || typeof options !== "object") {
+    throw new Error("collectGitHubCiIncident options must be an object");
+  }
+  const repository = assertRepository(options.repository);
+  const runId = assertPositiveInteger(options.runId, "runId");
+  const token = options.token?.trim() || undefined;
+  const fetchImpl = options.fetch ?? globalThis.fetch;
+  if (typeof fetchImpl !== "function") {
+    throw new Error("fetch implementation is required");
+  }
+  const apiBaseUrl = assertHttpUrl(options.apiBaseUrl ?? "https://api.github.com", "apiBaseUrl").replace(/\/+$/, "");
+  const maxLogTailBytes = options.maxLogTailBytes ?? DEFAULT_MAX_LOG_TAIL_BYTES;
+  if (!Number.isSafeInteger(maxLogTailBytes) || maxLogTailBytes < 0 || maxLogTailBytes > MAX_LOG_TAIL_BYTES) {
+    throw new Error(`maxLogTailBytes must be an integer between 0 and ${MAX_LOG_TAIL_BYTES}`);
+  }
+  const maxFailedJobs = options.maxFailedJobs ?? MAX_FAILED_JOBS;
+  if (!Number.isSafeInteger(maxFailedJobs) || maxFailedJobs < 1 || maxFailedJobs > MAX_FAILED_JOBS) {
+    throw new Error(`maxFailedJobs must be an integer between 1 and ${MAX_FAILED_JOBS}`);
+  }
+  const maxSuspectCommits = options.maxSuspectCommits ?? MAX_SUSPECT_COMMITS;
+  if (!Number.isSafeInteger(maxSuspectCommits) || maxSuspectCommits < 1 || maxSuspectCommits > MAX_SUSPECT_COMMITS) {
+    throw new Error(`maxSuspectCommits must be an integer between 1 and ${MAX_SUSPECT_COMMITS}`);
+  }
+
+  // 1. Fetch workflow run details.
+  const runRes = await fetchGitHubJson<GitHubWorkflowRun>(
+    fetchImpl,
+    `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}`,
+    token,
+    "workflow run",
+  );
+  if (!runRes.data) {
+    throw new Error(`Failed to fetch workflow run ${runId} for ${repository} (HTTP ${runRes.status})`);
+  }
+  const run = runRes.data;
+  const branch = assertSingleLineText(run.head_branch, "run.head_branch", MAX_SHORT_TEXT);
+  const headSha = assertSha(run.head_sha, "run.head_sha");
+  const workflowName = sanitizeTextForJson(run.name || "CI", MAX_SHORT_TEXT) || "CI";
+  const workflowPath = sanitizeTextForJson(run.path || workflowName, MAX_PATH_TEXT) || workflowName;
+  const runAttempt = typeof run.run_attempt === "number" && Number.isSafeInteger(run.run_attempt) && run.run_attempt >= 1
+    ? run.run_attempt
+    : 1;
+  const runUrl = assertHttpUrl(
+    run.html_url ?? `https://github.com/${repository}/actions/runs/${runId}`,
+    "run.html_url",
+  );
+
+  // 2. Fetch failed jobs and bounded log tails.
+  let jobsRes = runAttempt > 1
+    ? await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
+        fetchImpl,
+        `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/attempts/${runAttempt}/jobs?per_page=100`,
+        token,
+        "workflow run attempt jobs",
+      )
+    : await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
+        fetchImpl,
+        `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/jobs?per_page=100`,
+        token,
+        "workflow run jobs",
+      );
+  if (runAttempt > 1 && jobsRes.status === 404) {
+    jobsRes = await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
+      fetchImpl,
+      `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/jobs?per_page=100`,
+      token,
+      "workflow run jobs",
+    );
+  }
+  if (!jobsRes.data) {
+    throw new Error(`Failed to fetch jobs for workflow run ${runId} (HTTP ${jobsRes.status})`);
+  }
+  const rawFailedJobs = (jobsRes.data.jobs ?? [])
+    .filter((job) => typeof job.conclusion === "string" && FAILED_CONCLUSIONS.has(job.conclusion))
+    .slice(0, maxFailedJobs);
+
+  const failedJobs: CiFailedJob[] = [];
+  for (const job of rawFailedJobs) {
+    const failedSteps = (job.steps ?? [])
+      .filter((step) => typeof step.conclusion === "string" && FAILED_CONCLUSIONS.has(step.conclusion))
+      .map((step) => sanitizeTextForJson(step.name || "unnamed step", MAX_SHORT_TEXT))
+      .filter(Boolean)
+      .slice(0, MAX_FAILED_STEPS_PER_JOB);
+    const logTail = await fetchJobLogTail(fetchImpl, apiBaseUrl, repository, job.id, token, maxLogTailBytes);
+    failedJobs.push({
+      id: job.id,
+      name: sanitizeTextForJson(job.name || `job-${job.id}`, MAX_SHORT_TEXT),
+      conclusion: sanitizeTextForJson(job.conclusion || "failure", 64),
+      failedSteps,
+      logTail,
+    });
+  }
+
+  // 3. Find last green run SHA on the same branch & workflow.
+  let lastGreenSha: string | null = null;
+  const greenUrl = typeof run.workflow_id === "number" && Number.isSafeInteger(run.workflow_id) && run.workflow_id > 0
+    ? `${apiBaseUrl}/repos/${repository}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(branch)}&status=success&per_page=20`
+    : `${apiBaseUrl}/repos/${repository}/actions/runs?branch=${encodeURIComponent(branch)}&status=success&per_page=20`;
+  const greenRes = await fetchGitHubJson<{ workflow_runs?: GitHubWorkflowRun[] }>(
+    fetchImpl,
+    greenUrl,
+    token,
+    "previous green runs",
+  );
+  if (greenRes.data?.workflow_runs) {
+    const runCreatedMs = run.created_at ? Date.parse(run.created_at) : Number.NaN;
+    const candidates = greenRes.data.workflow_runs.filter((candidate) => {
+      if (candidate.conclusion !== "success") return false;
+      if (typeof candidate.head_sha !== "string" || !SHA_PATTERN.test(candidate.head_sha)) return false;
+      if (candidate.head_sha.toLowerCase() === headSha) return false;
+      if (typeof run.workflow_id !== "number") {
+        const sameWorkflow =
+          (candidate.path && candidate.path === workflowPath) ||
+          (candidate.name && candidate.name === workflowName);
+        if (!sameWorkflow) return false;
+      }
+      return true;
+    });
+    const priorCandidate = candidates.find((candidate) => {
+      if (typeof candidate.id === "number" && candidate.id < runId) return true;
+      if (Number.isFinite(runCreatedMs) && candidate.created_at) {
+        const candidateMs = Date.parse(candidate.created_at);
+        if (Number.isFinite(candidateMs) && candidateMs <= runCreatedMs) return true;
+      }
+      return false;
+    });
+    const chosen = priorCandidate ?? candidates[0];
+    if (chosen?.head_sha) lastGreenSha = chosen.head_sha.toLowerCase();
+  }
+
+  // 4. Compare commits between lastGreenSha and headSha to collect suspect commits & PR numbers.
+  const suspectCommits: CiSuspectCommit[] = [];
+  if (lastGreenSha && lastGreenSha !== headSha) {
+    const compareRes = await fetchGitHubJson<{ commits?: GitHubCompareCommit[] }>(
+      fetchImpl,
+      `${apiBaseUrl}/repos/${repository}/compare/${lastGreenSha}...${headSha}`,
+      token,
+      "commit compare",
+    );
+    if (compareRes.data?.commits) {
+      const commits = compareRes.data.commits.slice(-maxSuspectCommits);
+      for (const item of commits) {
+        if (typeof item.sha !== "string" || !SHA_PATTERN.test(item.sha)) continue;
+        const firstLine = (item.commit?.message ?? "").split(/\r?\n/, 1)[0] ?? "";
+        const subject = sanitizeTextForJson(firstLine || "(no commit message)", MAX_SHORT_TEXT);
+        const prNumber = extractPrNumber(subject);
+        suspectCommits.push(
+          prNumber !== undefined
+            ? { sha: item.sha.toLowerCase(), subject, prNumber }
+            : { sha: item.sha.toLowerCase(), subject },
+        );
+      }
+    }
+  } else if (run.head_commit?.id && SHA_PATTERN.test(run.head_commit.id)) {
+    const firstLine = (run.head_commit.message ?? "").split(/\r?\n/, 1)[0] ?? "";
+    const subject = sanitizeTextForJson(firstLine || "(no commit message)", MAX_SHORT_TEXT);
+    const prNumber = extractPrNumber(subject);
+    suspectCommits.push(
+      prNumber !== undefined
+        ? { sha: run.head_commit.id.toLowerCase(), subject, prNumber }
+        : { sha: run.head_commit.id.toLowerCase(), subject },
+    );
+  }
+
+  return createCiIncident({
+    repository,
+    branch,
+    headSha,
+    lastGreenSha,
+    workflowName,
+    workflowPath,
+    runId,
+    runAttempt,
+    runUrl,
+    failedJobs,
+    suspectCommits,
+    createdAt: options.createdAt ?? run.created_at ?? new Date().toISOString(),
+    episodeKey: options.episodeKey,
+    maxLogTailBytes,
+  });
+}

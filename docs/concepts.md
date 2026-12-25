@@ -262,3 +262,46 @@ Apart from the agent's clone in `AGENT_WORKDIR`, plumb keeps its files beside
   `LOG_FILE`, holds the lock, cooldown, counter, and `deploy-sha` files.
 
 Timestamps that plumb writes are UTC ISO 8601 strings ending in `Z`.
+
+## CI incidents and worker leases
+
+When a repository's default branch breaks in GitHub Actions, diagnosis and
+repair may happen headlessly in CI or on an external worker (such as a local
+Station host). `@kontourai/plumb/incident` and `@kontourai/plumb/lease` separate
+incident collection from worker ownership so both hosts share one contract:
+
+1. **Portable incident snapshot (`ci-incident/v1`)**: `collectGitHubCiIncident`
+   queries the GitHub REST API (using `fetch`) for a failing workflow run,
+   its failed jobs and failed steps, bounded UTF-8 log tails (never forwarding
+   the API token across log download redirects and redacting it if echoed), the
+   last green run SHA on the same branch and workflow, and the compare commit
+   range (`lastGreenSha...headSha`) with extracted PR numbers. Returned
+   `CiIncident` objects are deeply frozen and bounded to fit inside a single
+   GitHub issue body.
+2. **Durable markers**: `formatCiIncidentMarker` serializes a validated
+   `CiIncident` into a deterministic HTML-comment marker
+   (`<!-- plumb:ci-incident/v1 ... -->`) with angle brackets escaped as JSON
+   unicode escapes so log output can never prematurely close the comment.
+   `extractCiIncidentFromText` scans arbitrary markdown and validates any marker
+   against the full `ci-incident/v1` schema before returning a frozen incident.
+3. **Episode keying**: `episodeKey` groups consecutive failures after the same
+   `lastGreenSha` on `(repository, branch, workflowPath)` into a single repair
+   episode instead of spawning duplicate issues on every push.
+4. **TTL-bounded claim leases (`IncidentLeaseStore`)**: workers coordinate
+   through `claim`, `heartbeat`, `release`, `status`, and `recordOutcome`:
+   - `InMemoryIncidentLeaseStore` supports deterministic in-process testing.
+   - `FileIncidentLeaseStore` uses exclusive lockfiles (`O_EXCL`) and atomic
+     renames on local disk with TTL expiry takeover.
+   - `GitHubIssueLeaseStore` creates or updates one durable tracking issue per
+     `episodeKey` embedding the `ci-incident/v1` marker, coordinates claims,
+     heartbeats, and releases via structured marker comments with post-write
+     comment-order conflict detection, and closes the tracking issue when an
+     outcome is recorded as `verified-green`.
+5. **Guarded incident escalation (`escalateCiIncident`)**: checks Plumb's
+   deduplication (`episodeKey:headSha`), per-episode cooldown, and daily cap
+   guards first; runs an optional `confirm` hook using the same
+   `reproduced` / `not-reproduced` / `inconclusive` contract as `plumb confirm`
+   (short-circuiting flakes without claiming a lease or consuming the daily
+   cap); acquires a lease (honoring an optional claim wait window); and invokes
+   the pluggable `executor(incident, lease)` or `fallback` if the claim window
+   expires or the executor fails.
