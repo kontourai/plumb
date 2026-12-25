@@ -123,6 +123,16 @@
       "id": "shared-checks",
       "title": "Shared check observations and required checks",
       "source": "docs/shared-checks.md"
+    },
+    {
+      "id": "ci-incidents",
+      "title": "CI incidents and worker claim leases",
+      "source": "docs/concepts.md#ci-incidents-and-worker-leases"
+    },
+    {
+      "id": "incident-cli",
+      "title": "CLI reference: plumb incident collect, claim, escalate",
+      "source": "docs/reference.md#plumb-incident"
     }
   ],
   "exclude": []

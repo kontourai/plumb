@@ -10,10 +10,14 @@ pieces behave together, read [Concepts](concepts.md).
 plumb run [--context <key>=<value>]
 plumb escalate <context-name> <log-file>
 plumb confirm <context-name> <finding-file> <repro-command>
+plumb incident collect --repo <owner/repo> --run-id <id> [--token <token>] [--api-url <url>] [--max-log-bytes <n>] [--out <file>] [--format json|marker]
+plumb incident claim (--incident <file> | --episode-key <key>) --worker-id <id> [--worker-kind <kind>] [--ttl <secs>] [--store file|github] [--state-dir <dir>] [--repo <owner/repo>] [--token <token>] [--api-url <url>] [--label <label>]
+plumb incident escalate (--incident <file> | --repo <owner/repo> --run-id <id>) --worker-id <id> [--worker-kind <kind>] [--ttl <secs>] [--store file|github] [--state-dir <dir>] [--repo <owner/repo>] [--token <token>] [--api-url <url>] [--label <label>] [--cooldown-secs <n>] [--daily-cap <n>] [--dedup-secs <n>] [--claim-wait-secs <n>] [--confirm-cmd <cmd>] [--exec-cmd <cmd>] [--fallback-cmd <cmd>]
 ```
 
-Every command loads the config first (see [Configuration](#configuration)). Any
-error, including a config error, is printed as `plumb: <message>` on stderr
+`plumb run`, `plumb escalate`, and `plumb confirm` load the config first (see
+[Configuration](#configuration)). `plumb incident` subcommands work standalone
+without `PLUMB_CONFIG`. Any error is printed as `plumb: <message>` on stderr
 with exit code 1.
 
 ### plumb run
@@ -63,6 +67,40 @@ runs), or the agent command fails.
 
 The repro sees two extra variables: `PLUMB_REPRO_CMD`, the command itself,
 and `PLUMB_VERDICT_FILE`, where it writes its verdict.
+
+### plumb incident
+
+Standalone subcommands for portable `ci-incident/v1` snapshots and worker claim
+leases. None of these require `PLUMB_CONFIG`.
+
+- **`plumb incident collect`**: fetches a GitHub Actions workflow run, failed
+  jobs and steps, bounded log tails, last green SHA, and compare commits. Reads
+  `GITHUB_REPOSITORY`, `GITHUB_RUN_ID`, `GITHUB_TOKEN` (or `GH_TOKEN`), and
+  `GITHUB_API_URL` as fallbacks when the matching flags are omitted. `--format`
+  accepts `json` (default) or `marker`. Writes to `--out <file>` or stdout and
+  exits `0` on success.
+- **`plumb incident claim`**: claims a TTL-bounded lease (default `1800`
+  seconds) against `--store file` (`--state-dir` / `PLUMB_STATE_DIR`) or
+  `--store github` (`--repo` and `--token` / `GITHUB_TOKEN`, optional `--label`
+  defaulting to `plumb:ci-incident`). `--incident` accepts either JSON or
+  markdown containing a `ci-incident/v1` marker. Prints the JSON
+  `LeaseClaimResult` on stdout and exits `0` when acquired, `2` when denied
+  (`already-claimed`, `conflict`, or `already-resolved`), or `1` on error.
+- **`plumb incident escalate`**: loads `--incident <file>` or collects live from
+  `--repo` and `--run-id`, then runs `escalateCiIncident`. Optional shell hooks:
+  - `--confirm-cmd <cmd>` receives `PLUMB_INCIDENT_FILE` and
+    `PLUMB_VERDICT_FILE` and follows the same `reproduced` / `not-reproduced` /
+    `inconclusive` verdict contract as `plumb confirm`.
+  - `--exec-cmd <cmd>` receives `PLUMB_INCIDENT_FILE`, `PLUMB_EPISODE_KEY`,
+    `PLUMB_LEASE_TOKEN`, `PLUMB_WORKER_ID`, `PLUMB_WORKER_KIND`, and
+    `PLUMB_OUTCOME_FILE` (optional JSON `{ outcome, summary, prUrl?, fixSha?,
+    closeIssue? }`).
+  - `--fallback-cmd <cmd>` runs when `--claim-wait-secs` expires or
+    `--exec-cmd` fails, receiving `PLUMB_FALLBACK_REASON` and optional
+    `PLUMB_FALLBACK_ERROR`.
+  Prints the JSON `CiIncidentEscalationResult` on stdout. Exit codes: `0` for
+  `executed`, `fallback-executed`, or `suppressed`; `2` for `not-reproduced` or
+  `claimed-by-other`; `3` for `inconclusive`; `1` for `failed` or errors.
 
 ### Usage and exit codes
 
@@ -146,7 +184,9 @@ run(config, { context: `deploy=${process.env.DEPLOY_SHA}` });
 escalate("custom-job", "/var/log/custom-job.log", config);
 ```
 
-The package exports these functions and their types. All are synchronous.
+The package exports the deployment functions synchronously and the CI incident
+and lease APIs asynchronously (also available from `@kontourai/plumb/incident`
+and `@kontourai/plumb/lease`).
 
 ### loadConfig
 
@@ -229,6 +269,69 @@ exit status or `null`, `verdict` is what the repro wrote to
 `escalation` is the `EscalateResult`, present only when reproduced.
 `findingsLogPath(logFile)` returns the findings log path. Throws on a missing
 or blank finding file, a malformed setting, or a failed agent command.
+
+### CI incidents (`@kontourai/plumb/incident`)
+
+```ts
+import {
+  collectGitHubCiIncident,
+  createCiIncident,
+  deriveEpisodeKey,
+  extractCiIncidentFromText,
+  formatCiIncidentMarker,
+  parseCiIncident,
+} from "@kontourai/plumb/incident";
+```
+
+- `createCiIncident(input)`: builds and deeply freezes a bounded `CiIncident`
+  (`schemaVersion: "ci-incident/v1"`), normalizing SHAs to lowercase, deriving
+  deterministic `id` and `episodeKey` when omitted, and truncating `logTail`
+  safely on UTF-8 boundaries within the 48 KiB JSON budget.
+- `parseCiIncident(value)`: validates an object or JSON string against the
+  strict `ci-incident/v1` schema and size bounds, returning a deeply frozen
+  `CiIncident` or throwing on malformed or oversized input.
+- `formatCiIncidentMarker(incident)` / `extractCiIncidentFromText(text)`:
+  serializes and extracts deterministic `<!-- plumb:ci-incident/v1 ... -->`
+  markers with angle brackets escaped so arbitrary logs cannot break HTML
+  comments. `extractCiIncidentFromText` returns `null` when no valid bounded
+  marker is present.
+- `collectGitHubCiIncident({ repository, runId, token?, fetch?, apiBaseUrl?, maxLogTailBytes? })`:
+  collects workflow run metadata, failed jobs/steps, streaming bounded log tails
+  (without forwarding `Authorization` across redirects and redacting `token`),
+  last green SHA on the same branch and workflow, and `lastGreenSha...headSha`
+  suspect commits with extracted PR numbers.
+
+### Incident leases and escalation (`@kontourai/plumb/lease`)
+
+```ts
+import {
+  FileIncidentLeaseStore,
+  GitHubIssueLeaseStore,
+  InMemoryIncidentLeaseStore,
+  createIncidentGuardState,
+  escalateCiIncident,
+} from "@kontourai/plumb/lease";
+```
+
+- `IncidentLeaseStore`: provider-neutral async interface with `claim`,
+  `heartbeat`, `release`, `status`, and `recordOutcome` over TTL-bounded
+  `IncidentLease` records (`{ episodeKey, workerId, workerKind, claimedAt,
+  expiresAt, leaseToken }`).
+- `InMemoryIncidentLeaseStore`: deterministic in-memory store for tests.
+- `FileIncidentLeaseStore`: exclusive-lockfile (`O_EXCL`) and atomic-rename
+  local store with TTL expiry takeover.
+- `GitHubIssueLeaseStore`: maintains one durable tracking issue per `episodeKey`
+  (labeled `plumb:ci-incident` by default) embedding the `ci-incident/v1`
+  marker, records claims/heartbeats/releases as bounded marker comments with
+  post-write comment-order conflict detection, and closes the issue on
+  `verified-green`.
+- `escalateCiIncident(incident, options)`: runs dedup, cooldown, and daily-cap
+  guards (via `guards.stateDir` or `guardState` from
+  `createIncidentGuardState()`), runs optional `confirm(incident)`, claims a
+  lease (waiting up to `claimWaitMs`), invokes `executor(incident, lease)` or
+  `fallback(incident, context)` on claim-window expiry or executor failure,
+  records the outcome, releases the lease, and returns a frozen
+  `CiIncidentEscalationResult`.
 
 ## Troubleshooting
 
