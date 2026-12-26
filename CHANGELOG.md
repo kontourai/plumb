@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.4](https://github.com/kontourai/plumb/compare/v0.3.3...v0.3.4) (2026-12-26)
+
+
+### Bug Fixes
+
+* **lease:** require unambiguous comments and closed verifier-backed recovery ([#60](https://github.com/kontourai/plumb/issues/60)) ([d8b6fd1](https://github.com/kontourai/plumb/commit/d8b6fd1b41401adeb05f52ae9cf10ba8fb0974e3))
+
 ## [0.3.3](https://github.com/kontourai/plumb/compare/v0.3.2...v0.3.3) (2026-12-26)
 
 
