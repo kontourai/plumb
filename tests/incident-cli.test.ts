@@ -41,9 +41,13 @@ function makeMockCollectFetch(): typeof globalThis.fetch {
           name: "CI",
           path: ".github/workflows/ci.yml",
           workflow_id: 1,
+          event: "push",
           head_branch: "main",
           head_sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+          head_repository: { full_name: "kontourai/plumb" },
           run_attempt: 1,
+          status: "completed",
+          conclusion: "failure",
           html_url: "https://github.com/kontourai/plumb/actions/runs/900",
           created_at: "2026-12-25T10:00:00Z",
         }),
@@ -73,8 +77,24 @@ function makeMockCollectFetch(): typeof globalThis.fetch {
         JSON.stringify({
           workflow_runs: [
             {
+              id: 950,
+              workflow_id: 1,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/plumb" },
+              head_sha: "ffffffffffffffffffffffffffffffffffffffff",
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-25T11:00:00Z",
+            },
+            {
               id: 899,
+              workflow_id: 1,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/plumb" },
               head_sha: "1111111111111111111111111111111111111111",
+              status: "completed",
               conclusion: "success",
               created_at: "2026-12-25T09:00:00Z",
             },
@@ -83,9 +103,12 @@ function makeMockCollectFetch(): typeof globalThis.fetch {
         { status: 200 },
       );
     }
-    if (url.includes("/compare/")) {
+    if (url.endsWith("/compare/1111111111111111111111111111111111111111...eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")) {
       return new Response(
         JSON.stringify({
+          status: "ahead",
+          ahead_by: 1,
+          behind_by: 0,
           commits: [
             {
               sha: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
@@ -124,6 +147,7 @@ test("plumb incident collect outputs JSON or marker and redacts tokens on error"
     const parsed = JSON.parse(readFileSync(outFile, "utf8"));
     assert.equal(parsed.schemaVersion, "ci-incident/v1");
     assert.equal(parsed.runId, 900);
+    assert.equal(parsed.lastGreenSha, "1111111111111111111111111111111111111111");
     assert.equal(parsed.suspectCommits[0].prNumber, 12);
 
     const markerStreams = captureStreams();

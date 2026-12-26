@@ -28,12 +28,21 @@ export const DEFAULT_INCIDENT_COOLDOWN_SECONDS = 21_600;
 export const DEFAULT_INCIDENT_DAILY_CAP = 8;
 export const DEFAULT_INCIDENT_DEDUP_SECONDS = 86_400;
 export const DEFAULT_GITHUB_INCIDENT_LABEL = "plumb:ci-incident";
+export const DEFAULT_TRUSTED_GITHUB_AUTHOR_ASSOCIATIONS = Object.freeze([
+  "OWNER",
+  "MEMBER",
+  "COLLABORATOR",
+] as const);
+export const DEFAULT_TRUSTED_GITHUB_ACTORS = Object.freeze([
+  "github-actions[bot]",
+] as const);
 
 const MAX_SHORT_TEXT = 256;
 const MAX_SUMMARY_BYTES = 4_096;
 const MAX_COMMENT_MARKER_BYTES = 8_192;
 const MAX_API_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_COMMENT_PAGES = 10;
+const MAX_ISSUE_PAGES = 10;
 const MUTEX_STALE_MS = 30_000;
 const MUTEX_RETRY_ATTEMPTS = 25;
 const REPO_PATTERN = /^[A-Za-z0-9._-]+\/[A-Za-z0-9._-]+$/;
@@ -168,6 +177,8 @@ export interface GitHubIssueLeaseStoreOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly apiBaseUrl?: string;
   readonly label?: string;
+  readonly trustedActors?: readonly string[];
+  readonly trustedAuthorAssociations?: readonly string[];
   readonly now?: () => Date;
   readonly generateToken?: () => string;
 }
@@ -770,6 +781,16 @@ export class FileIncidentLeaseStore implements IncidentLeaseStore {
   }
 }
 
+interface GitHubActor {
+  login?: string;
+  type?: string;
+}
+
+interface GitHubAppInfo {
+  slug?: string;
+  name?: string;
+}
+
 interface GitHubIssue {
   number: number;
   state: "open" | "closed";
@@ -777,12 +798,23 @@ interface GitHubIssue {
   body?: string | null;
   html_url?: string;
   pull_request?: unknown;
+  user?: GitHubActor | null;
+  author_association?: string | null;
+  performed_via_github_app?: GitHubAppInfo | null;
 }
 
 interface GitHubComment {
   id: number;
   body?: string | null;
   created_at?: string;
+  user?: GitHubActor | null;
+  author_association?: string | null;
+  performed_via_github_app?: GitHubAppInfo | null;
+}
+
+interface GitHubActorTrustPolicy {
+  readonly trustedActors: ReadonlySet<string>;
+  readonly trustedAuthorAssociations: ReadonlySet<string>;
 }
 
 interface LeaseMarkerPayload {
@@ -794,6 +826,7 @@ interface LeaseMarkerPayload {
   expiresAt: string;
   leaseToken: string;
   eventAt: string;
+  ttlSeconds?: number;
   reason?: string;
 }
 
@@ -893,13 +926,78 @@ function renderTrackingIssueBody(episodeKey: string, incident?: CiIncident): str
   ].join("\n");
 }
 
-function parseNextLink(linkHeader: string | null): string | null {
+function parseNextLink(
+  linkHeader: string | null,
+  apiBaseUrl: string,
+  currentUrl: string,
+): string | null {
   if (!linkHeader) return null;
+  const baseOrigin = new URL(apiBaseUrl).origin;
   for (const part of linkHeader.split(",")) {
     const match = /<([^>]+)>;\s*rel="next"/.exec(part);
-    if (match?.[1]) return match[1];
+    if (!match?.[1]) continue;
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(match[1], currentUrl);
+    } catch {
+      throw new Error("GitHub API returned malformed pagination Link header");
+    }
+    if ((nextUrl.protocol !== "https:" && nextUrl.protocol !== "http:") || nextUrl.origin !== baseOrigin) {
+      throw new Error("GitHub API returned cross-origin pagination Link header");
+    }
+    return nextUrl.toString();
   }
   return null;
+}
+
+function normalizeTrustSet(
+  values: readonly string[],
+  field: string,
+  normalize: (value: string) => string,
+): Set<string> {
+  if (!Array.isArray(values)) {
+    throw new Error(`${field} must be an array of strings`);
+  }
+  const set = new Set<string>();
+  for (let i = 0; i < values.length; i += 1) {
+    set.add(normalize(assertSingleLine(values[i], `${field}[${i}]`, 100)));
+  }
+  return set;
+}
+
+function isTrustedGitHubActor(
+  item: {
+    user?: GitHubActor | null;
+    author_association?: string | null;
+    performed_via_github_app?: GitHubAppInfo | null;
+  },
+  policy: GitHubActorTrustPolicy,
+): boolean {
+  const login = typeof item.user?.login === "string" ? item.user.login.trim().toLowerCase() : "";
+  if (!login) return false;
+  const userType = typeof item.user?.type === "string" ? item.user.type : "";
+  const association =
+    typeof item.author_association === "string" ? item.author_association.trim().toUpperCase() : "";
+  const appSlug =
+    typeof item.performed_via_github_app?.slug === "string"
+      ? item.performed_via_github_app.slug.trim().toLowerCase()
+      : "";
+
+  if (policy.trustedActors.has(login)) {
+    if (login.endsWith("[bot]")) {
+      if (userType !== "Bot") return false;
+      if (appSlug && login === "github-actions[bot]" && appSlug !== "github-actions") {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  if (association && policy.trustedAuthorAssociations.has(association)) {
+    return true;
+  }
+
+  return false;
 }
 
 async function readBoundedJson<T>(response: Response, label: string): Promise<T> {
@@ -960,10 +1058,18 @@ function parseLeaseMarker(body: string | null | undefined, expectedEpisodeKey: s
       typeof raw.eventAt === "string" && Number.isFinite(Date.parse(raw.eventAt))
         ? new Date(Date.parse(raw.eventAt)).toISOString()
         : lease.claimedAt;
+    const ttlSeconds =
+      typeof raw.ttlSeconds === "number" &&
+      Number.isSafeInteger(raw.ttlSeconds) &&
+      raw.ttlSeconds >= 1 &&
+      raw.ttlSeconds <= MAX_LEASE_TTL_SECONDS
+        ? raw.ttlSeconds
+        : undefined;
     return {
       action: raw.action,
       ...lease,
       eventAt,
+      ...(ttlSeconds !== undefined ? { ttlSeconds } : {}),
       ...(typeof raw.reason === "string" ? { reason: raw.reason.slice(0, MAX_SHORT_TEXT) } : {}),
     };
   } catch {
@@ -994,36 +1100,80 @@ function parseOutcomeMarker(body: string | null | undefined, expectedEpisodeKey:
 interface ReplayedComments {
   lease?: IncidentLease;
   outcome?: IncidentOutcome;
+  lastAppliedCommentId?: number;
 }
 
-function replayIssueComments(comments: readonly GitHubComment[], episodeKey: string): ReplayedComments {
-  const sorted = [...comments].sort((a, b) => a.id - b.id);
+function resolveMarkerTtlMs(leaseEvent: LeaseMarkerPayload): number {
+  if (
+    typeof leaseEvent.ttlSeconds === "number" &&
+    Number.isSafeInteger(leaseEvent.ttlSeconds) &&
+    leaseEvent.ttlSeconds >= 1 &&
+    leaseEvent.ttlSeconds <= MAX_LEASE_TTL_SECONDS
+  ) {
+    return leaseEvent.ttlSeconds * 1000;
+  }
+  const baseMs =
+    leaseEvent.action === "heartbeat" ? Date.parse(leaseEvent.eventAt) : Date.parse(leaseEvent.claimedAt);
+  const rawDiff = Date.parse(leaseEvent.expiresAt) - baseMs;
+  if (!Number.isFinite(rawDiff) || rawDiff < 1_000) return 1_000;
+  return Math.min(rawDiff, MAX_LEASE_TTL_SECONDS * 1000);
+}
+
+function replayIssueComments(
+  comments: readonly GitHubComment[],
+  episodeKey: string,
+  trustPolicy: GitHubActorTrustPolicy,
+): ReplayedComments {
+  const sorted = comments
+    .filter(
+      (comment) =>
+        comment &&
+        typeof comment.id === "number" &&
+        Number.isSafeInteger(comment.id) &&
+        isTrustedGitHubActor(comment, trustPolicy),
+    )
+    .sort((a, b) => a.id - b.id);
   let currentLease: IncidentLease | undefined;
   let latestOutcome: IncidentOutcome | undefined;
+  let lastAppliedCommentId: number | undefined;
 
   for (const comment of sorted) {
+    const serverCreatedMs =
+      typeof comment.created_at === "string" ? Date.parse(comment.created_at) : Number.NaN;
     const leaseEvent = parseLeaseMarker(comment.body, episodeKey);
     if (leaseEvent) {
-      const eventMs = Date.parse(leaseEvent.eventAt);
-      if (leaseEvent.action === "claim") {
-        // Earlier comment wins if its lease had not yet expired when this claim arrived.
-        if (!currentLease || Date.parse(currentLease.expiresAt) <= eventMs) {
-          currentLease = buildLease(leaseEvent);
-        }
-      } else if (leaseEvent.action === "heartbeat") {
-        if (
-          currentLease &&
-          currentLease.leaseToken === leaseEvent.leaseToken &&
-          Date.parse(currentLease.expiresAt) > eventMs
-        ) {
-          currentLease = buildLease({
-            ...currentLease,
-            expiresAt: leaseEvent.expiresAt,
-          });
-        }
-      } else if (leaseEvent.action === "release") {
-        if (currentLease && currentLease.leaseToken === leaseEvent.leaseToken) {
-          currentLease = undefined;
+      const eventMs = Number.isFinite(serverCreatedMs) ? serverCreatedMs : Date.parse(leaseEvent.eventAt);
+      if (Number.isFinite(eventMs)) {
+        if (leaseEvent.action === "claim") {
+          // Earlier trusted comment wins if its lease had not yet expired at this
+          // comment's authoritative server creation timestamp.
+          if (!currentLease || Date.parse(currentLease.expiresAt) <= eventMs) {
+            const ttlMs = resolveMarkerTtlMs(leaseEvent);
+            currentLease = buildLease({
+              ...leaseEvent,
+              claimedAt: new Date(eventMs).toISOString(),
+              expiresAt: new Date(eventMs + ttlMs).toISOString(),
+            });
+            lastAppliedCommentId = comment.id;
+          }
+        } else if (leaseEvent.action === "heartbeat") {
+          if (
+            currentLease &&
+            currentLease.leaseToken === leaseEvent.leaseToken &&
+            Date.parse(currentLease.expiresAt) > eventMs
+          ) {
+            const ttlMs = resolveMarkerTtlMs(leaseEvent);
+            currentLease = buildLease({
+              ...currentLease,
+              expiresAt: new Date(eventMs + ttlMs).toISOString(),
+            });
+            lastAppliedCommentId = comment.id;
+          }
+        } else if (leaseEvent.action === "release") {
+          if (currentLease && currentLease.leaseToken === leaseEvent.leaseToken) {
+            currentLease = undefined;
+            lastAppliedCommentId = comment.id;
+          }
         }
       }
     }
@@ -1033,11 +1183,12 @@ function replayIssueComments(comments: readonly GitHubComment[], episodeKey: str
       latestOutcome = outcome;
       if (outcome.kind === "verified-green") {
         currentLease = undefined;
+        lastAppliedCommentId = comment.id;
       }
     }
   }
 
-  return { lease: currentLease, outcome: latestOutcome };
+  return { lease: currentLease, outcome: latestOutcome, lastAppliedCommentId };
 }
 
 export class GitHubIssueLeaseStore implements IncidentLeaseStore {
@@ -1046,6 +1197,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly apiBaseUrl: string;
   private readonly label: string;
+  private readonly trustPolicy: GitHubActorTrustPolicy;
   private readonly nowFn: () => Date;
   private readonly generateToken: () => string;
 
@@ -1061,8 +1213,36 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     }
     this.apiBaseUrl = assertHttpUrl(options.apiBaseUrl ?? "https://api.github.com", "apiBaseUrl").replace(/\/+$/, "");
     this.label = assertSingleLine(options.label ?? DEFAULT_GITHUB_INCIDENT_LABEL, "label", 100);
+    this.trustPolicy = {
+      trustedActors: normalizeTrustSet(
+        options.trustedActors ?? DEFAULT_TRUSTED_GITHUB_ACTORS,
+        "trustedActors",
+        (value) => value.toLowerCase(),
+      ),
+      trustedAuthorAssociations: normalizeTrustSet(
+        options.trustedAuthorAssociations ?? DEFAULT_TRUSTED_GITHUB_AUTHOR_ASSOCIATIONS,
+        "trustedAuthorAssociations",
+        (value) => value.toUpperCase(),
+      ),
+    };
     this.nowFn = options.now ?? (() => new Date());
     this.generateToken = options.generateToken ?? defaultGenerateToken;
+  }
+
+  private assertTrustedWrittenActor(
+    item: {
+      user?: GitHubActor | null;
+      author_association?: string | null;
+      performed_via_github_app?: GitHubAppInfo | null;
+    },
+    label: string,
+  ): void {
+    if (isTrustedGitHubActor(item, this.trustPolicy)) return;
+    const login = item.user?.login ?? "<unknown>";
+    const association = item.author_association ?? "<none>";
+    throw new Error(
+      `GitHub actor "${login}" (author_association: ${association}) for ${label} is not trusted; configure trustedActors or use a maintainer or github-actions token`,
+    );
   }
 
   private headers(): Record<string, string> {
@@ -1095,12 +1275,23 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
   }
 
   private async findTrackingIssues(episodeKey: string): Promise<GitHubIssue[]> {
-    const url = `${this.apiBaseUrl}/repos/${this.repository}/issues?state=all&labels=${encodeURIComponent(this.label)}&per_page=100&sort=updated&direction=desc`;
-    const { data } = await this.requestJson<GitHubIssue[]>("GET", url, "list incident issues");
-    const matching = (Array.isArray(data) ? data : []).filter((issue) => {
-      if (!issue || issue.pull_request) return false;
-      return extractEpisodeKeyFromIssueBody(issue.body) === episodeKey;
-    });
+    const matching: GitHubIssue[] = [];
+    let nextUrl: string | null =
+      `${this.apiBaseUrl}/repos/${this.repository}/issues?state=all&labels=${encodeURIComponent(this.label)}&per_page=100&sort=updated&direction=desc`;
+    for (let page = 0; page < MAX_ISSUE_PAGES && nextUrl; page += 1) {
+      const currentUrl = nextUrl;
+      const { data, headers } = await this.requestJson<GitHubIssue[]>("GET", currentUrl, "list incident issues");
+      if (Array.isArray(data)) {
+        for (const issue of data) {
+          if (!issue || issue.pull_request) continue;
+          if (!isTrustedGitHubActor(issue, this.trustPolicy)) continue;
+          if (extractEpisodeKeyFromIssueBody(issue.body) === episodeKey) {
+            matching.push(issue);
+          }
+        }
+      }
+      nextUrl = parseNextLink(headers.get("link"), this.apiBaseUrl, currentUrl);
+    }
     // Canonical order: open issues first, lowest issue number first.
     matching.sort((a, b) => {
       if (a.state !== b.state) return a.state === "open" ? -1 : 1;
@@ -1114,9 +1305,19 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     let nextUrl: string | null =
       `${this.apiBaseUrl}/repos/${this.repository}/issues/${issueNumber}/comments?per_page=100`;
     for (let page = 0; page < MAX_COMMENT_PAGES && nextUrl; page += 1) {
-      const { data, headers } = await this.requestJson<GitHubComment[]>("GET", nextUrl, `issue #${issueNumber} comments`);
+      const currentUrl = nextUrl;
+      const { data, headers } = await this.requestJson<GitHubComment[]>(
+        "GET",
+        currentUrl,
+        `issue #${issueNumber} comments`,
+      );
       if (Array.isArray(data)) all.push(...data);
-      nextUrl = parseNextLink(headers.get("link"));
+      nextUrl = parseNextLink(headers.get("link"), this.apiBaseUrl, currentUrl);
+    }
+    if (nextUrl) {
+      throw new Error(
+        `Issue #${issueNumber} exceeded maximum supported comment history (${MAX_COMMENT_PAGES} pages); refusing to compute lease state from truncated comments`,
+      );
     }
     return all;
   }
@@ -1157,7 +1358,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     const closedIssue = matches[0];
     if (closedIssue) {
       const comments = await this.listComments(closedIssue.number);
-      const replayed = replayIssueComments(comments, episodeKey);
+      const replayed = replayIssueComments(comments, episodeKey, this.trustPolicy);
       if (replayed.outcome?.kind === "verified-green") {
         return { issue: closedIssue, created: false, resolved: true };
       }
@@ -1169,6 +1370,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       body: renderTrackingIssueBody(episodeKey, incident),
       labels: [this.label],
     });
+    this.assertTrustedWrittenActor(createdIssue, "tracking issue");
     const canonical = (await this.findTrackingIssues(episodeKey)).find((issue) => issue.state === "open") ?? createdIssue;
     return { issue: canonical, created: true, resolved: false };
   }
@@ -1191,7 +1393,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     }
 
     const beforeComments = await this.listComments(issue.number);
-    const beforeState = replayIssueComments(beforeComments, episodeKey);
+    const beforeState = replayIssueComments(beforeComments, episodeKey, this.trustPolicy);
     if (beforeState.outcome?.kind === "verified-green") {
       return deepFreeze({ acquired: false, reason: "already-resolved" });
     }
@@ -1211,21 +1413,27 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       action: "claim",
       ...lease,
       eventAt: lease.claimedAt,
+      ttlSeconds,
     };
     const commentBody = [
       `Claiming CI incident lease for worker \`${workerId}\` (\`${workerKind}\`), expires at \`${lease.expiresAt}\`.`,
       "",
       formatScopedMarker(LEASE_MARKER_PREFIX, markerPayload),
     ].join("\n");
-    await this.postComment(issue.number, commentBody);
+    const posted = await this.postComment(issue.number, commentBody);
+    this.assertTrustedWrittenActor(posted, "lease claim comment");
 
-    // Post-write read-back conflict detection via monotonic GitHub comment ordering.
+    // Post-write read-back conflict detection via monotonic GitHub comment ordering
+    // and authoritative server timestamps across trusted comments only.
     const afterComments = await this.listComments(issue.number);
-    const afterState = replayIssueComments(afterComments, episodeKey);
+    const afterState = replayIssueComments(afterComments, episodeKey, this.trustPolicy);
     if (afterState.outcome?.kind === "verified-green") {
       return deepFreeze({ acquired: false, reason: "already-resolved" });
     }
-    if (afterState.lease?.leaseToken === lease.leaseToken) {
+    if (
+      afterState.lease?.leaseToken === lease.leaseToken &&
+      afterState.lastAppliedCommentId === posted.id
+    ) {
       return deepFreeze({ acquired: true, lease: afterState.lease });
     }
     return deepFreeze({
@@ -1247,7 +1455,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     if (!openIssue) return deepFreeze({ renewed: false, reason: "not-found" });
 
     const comments = await this.listComments(openIssue.number);
-    const state = replayIssueComments(comments, episodeKey);
+    const state = replayIssueComments(comments, episodeKey, this.trustPolicy);
     if (!state.lease) return deepFreeze({ renewed: false, reason: "not-found" });
     if (state.lease.leaseToken !== leaseToken) return deepFreeze({ renewed: false, reason: "token-mismatch" });
     if (!isLeaseActive(state.lease, nowMs)) return deepFreeze({ renewed: false, reason: "expired" });
@@ -1260,8 +1468,9 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       action: "heartbeat",
       ...renewed,
       eventAt: now.toISOString(),
+      ttlSeconds,
     };
-    await this.postComment(
+    const posted = await this.postComment(
       openIssue.number,
       [
         `Renewed lease for \`${renewed.workerId}\`, new expiry \`${renewed.expiresAt}\`.`,
@@ -1269,7 +1478,23 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
         formatScopedMarker(LEASE_MARKER_PREFIX, markerPayload),
       ].join("\n"),
     );
-    return deepFreeze({ renewed: true, lease: renewed });
+    this.assertTrustedWrittenActor(posted, "lease heartbeat comment");
+
+    const afterComments = await this.listComments(openIssue.number);
+    const afterState = replayIssueComments(afterComments, episodeKey, this.trustPolicy);
+    if (afterState.outcome?.kind === "verified-green") {
+      return deepFreeze({ renewed: false, reason: "expired" });
+    }
+    if (!afterState.lease) {
+      return deepFreeze({ renewed: false, reason: "not-found" });
+    }
+    if (afterState.lease.leaseToken !== leaseToken) {
+      return deepFreeze({ renewed: false, reason: "token-mismatch" });
+    }
+    if ((afterState.lastAppliedCommentId ?? -1) < posted.id) {
+      return deepFreeze({ renewed: false, reason: "expired" });
+    }
+    return deepFreeze({ renewed: true, lease: afterState.lease });
   }
 
   async release(request: LeaseReleaseRequest): Promise<LeaseReleaseResult> {
@@ -1282,7 +1507,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     if (!openIssue) return deepFreeze({ released: false, reason: "not-found" });
 
     const comments = await this.listComments(openIssue.number);
-    const state = replayIssueComments(comments, episodeKey);
+    const state = replayIssueComments(comments, episodeKey, this.trustPolicy);
     if (!state.lease) return deepFreeze({ released: false, reason: "not-found" });
     if (state.lease.leaseToken !== leaseToken) return deepFreeze({ released: false, reason: "token-mismatch" });
 
@@ -1293,7 +1518,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       eventAt: now.toISOString(),
       ...(reason ? { reason } : {}),
     };
-    await this.postComment(
+    const posted = await this.postComment(
       openIssue.number,
       [
         `Released lease for \`${state.lease.workerId}\`${reason ? ` (${reason})` : ""}.`,
@@ -1301,6 +1526,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
         formatScopedMarker(LEASE_MARKER_PREFIX, markerPayload),
       ].join("\n"),
     );
+    this.assertTrustedWrittenActor(posted, "lease release comment");
     return deepFreeze({ released: true });
   }
 
@@ -1314,7 +1540,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     if (!issue) return deepFreeze({ episodeKey, state: "unclaimed" });
 
     const comments = await this.listComments(issue.number);
-    const state = replayIssueComments(comments, episodeKey);
+    const state = replayIssueComments(comments, episodeKey, this.trustPolicy);
     const meta = {
       issueNumber: issue.number,
       ...(issue.html_url ? { issueUrl: issue.html_url } : {}),
@@ -1357,7 +1583,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     }
 
     const comments = await this.listComments(issue.number);
-    const state = replayIssueComments(comments, episodeKey);
+    const state = replayIssueComments(comments, episodeKey, this.trustPolicy);
     if (
       request.leaseToken !== undefined &&
       isLeaseActive(state.lease, nowMs) &&
@@ -1380,7 +1606,8 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     if (outcome.fixSha) lines.push(`- **Fix SHA**: \`${outcome.fixSha}\``);
     lines.push("", formatScopedMarker(OUTCOME_MARKER_PREFIX, markerPayload));
 
-    await this.postComment(issue.number, lines.join("\n"));
+    const posted = await this.postComment(issue.number, lines.join("\n"));
+    this.assertTrustedWrittenActor(posted, "incident outcome comment");
 
     const shouldClose = request.closeIssue ?? outcome.kind === "verified-green";
     if (shouldClose && issue.state !== "closed") {
