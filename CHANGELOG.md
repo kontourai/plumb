@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.5](https://github.com/kontourai/plumb/compare/v0.3.4...v0.3.5) (2026-12-26)
+
+
+### Bug Fixes
+
+* **lease:** block replacement of unverified closed trackers and bind workers to an issue ([#62](https://github.com/kontourai/plumb/issues/62)) ([617b4bb](https://github.com/kontourai/plumb/commit/617b4bbe2bcd1e6160ebfe54c0eb44cc57f93b3e))
+
 ## [0.3.4](https://github.com/kontourai/plumb/compare/v0.3.3...v0.3.4) (2026-12-26)
 
 

@@ -1,6 +1,6 @@
 {
   "name": "@kontourai/plumb",
-  "version": "0.3.4",
+  "version": "0.3.5",
   "description": "The surveyor's plumb line: checks that things are true — and calls in repairs when they aren't.",
   "license": "Apache-2.0",
   "type": "module",
