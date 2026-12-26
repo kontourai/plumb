@@ -163,7 +163,9 @@ npx @kontourai/plumb incident escalate \
 dependencies. With `--store github`, Plumb maintains one durable tracking issue
 per `episodeKey`, embeds the `ci-incident/v1` marker, coordinates lease claims,
 heartbeats, and releases via structured comments with conflict detection, and
-closes the issue when an outcome is recorded as `verified-green`.
+closes the issue when an outcome is recorded as `verified-green`. Reopen a
+manually closed, unverified tracker before retrying. A replacement would lose
+the existing lease and recovery evidence.
 
 ## Programmatic API
 

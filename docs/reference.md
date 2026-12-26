@@ -364,8 +364,13 @@ import {
   verifier login (`recoveryActors`, default `github-actions[bot]`). A worker
   summary cannot supply another marker. The verifier login identifies the
   writer, not a specific workflow. A proposal cannot close an issue, and
-  manual closure alone does not resolve an episode. Restrict repository issue write access
-  and validate the recovery run before posting.
+  manual closure alone does not resolve an episode. Reopen the original
+  tracker before retrying so its lease and failed jobs stay attached. The store
+  refuses multiple trusted trackers for one episode, including closed copies.
+  GitHub workers should pass the issue number from status as
+  `expectedIssueNumber` when claiming. A missing or changed match then blocks
+  the claim and prevents creation. Reserve unbound creation for serialized
+  intake. Restrict issue write access and validate the recovery run before posting.
 - `escalateCiIncident(incident, options)`: runs dedup, cooldown, and daily-cap
   guards (via `guards.stateDir` or `guardState` from
   `createIncidentGuardState()`), runs optional `confirm(incident)`, claims a

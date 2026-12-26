@@ -1279,3 +1279,51 @@ test("worker proposals cannot close a tracker or resolve a manually closed issue
   assert.notEqual(status.state, "resolved");
   assert.equal(status.outcome?.kind, "fix-proposed");
 });
+
+test("manual closure cannot replace the holder or lose prior failed jobs", async () => {
+  const api = createMockGitHubApi();
+  const incident = makeIncident({ recoveryJobNames: ["earlier"] });
+  const store = new GitHubIssueLeaseStore({
+    repository: incident.repository, token: "fixture", fetch: api.fetch,
+    apiBaseUrl: "https://api.github.test",
+  });
+  const request = { episodeKey: incident.episodeKey, workerId: "two", workerKind: "station", ttlSeconds: 60 };
+  const first = await store.claim({ ...request, workerId: "one", incident });
+  assert.ok(first.acquired);
+  const issue = api.issues[0]!;
+  const body = issue.body;
+  issue.state = "closed";
+  await assert.rejects(() => store.claim(request), /reopen/i);
+  const next = makeIncident({runId: 405});
+  await assert.rejects(() => store.claim({ ...request, incident: next }), /reopen/i);
+  assert.equal(api.issues.length, 1);
+  assert.equal(issue.body, body);
+  assert.equal(issue.comments.length, 1);
+  issue.state = "open";
+  const competitor = await store.claim({ ...request, incident: next });
+  assert.equal(competitor.acquired, false);
+  assert.equal((await store.status(request.episodeKey)).lease?.workerId, "one");
+  assert.deepEqual(extractCiIncidentFromText(issue.body)?.recoveryJobNames, ["earlier", "test"]);
+});
+
+test("a worker bound to a tracker cannot create or switch issues when the index changes", async () => {
+  const api = createMockGitHubApi();
+  const incident = makeIncident();
+  const store = new GitHubIssueLeaseStore({
+    repository: incident.repository, token: "fixture", fetch: api.fetch,
+    apiBaseUrl: "https://api.github.test",
+  });
+  const request = { episodeKey: incident.episodeKey, workerId: "one", workerKind: "station", ttlSeconds: 60 };
+  await assert.rejects(() => store.claim({ ...request, expectedIssueNumber: 1 }), /expected tracking issue/);
+  assert.equal(api.issues.length, 0);
+  const first = await store.claim({ ...request, incident });
+  assert.ok(first.acquired);
+  const issue = api.issues[0]!;
+  await assert.rejects(() => store.claim({ ...request, expectedIssueNumber: issue.number + 1 }), /expected tracking issue/);
+  const same = await store.claim({ ...request, expectedIssueNumber: issue.number });
+  assert.deepEqual(same.acquired, false);
+  assert.equal(issue.comments.length, 1);
+  api.issues.push({ ...issue, number: issue.number + 1, state: "closed" });
+  await assert.rejects(() => store.claim(request), /Multiple tracking issues/);
+  await assert.rejects(() => store.status(request.episodeKey), /Multiple tracking issues/);
+});

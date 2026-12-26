@@ -81,6 +81,8 @@ export interface IncidentLease {
 }
 
 export interface ClaimLeaseRequest {
+  /** GitHub workers can bind to an existing tracker and prohibit creation. */
+  readonly expectedIssueNumber?: number;
   readonly incident?: CiIncident;
   readonly episodeKey: string;
   readonly workerId: string;
@@ -1320,11 +1322,9 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     if (matching.filter(issue => issue.state === "open").length > 1) {
       throw new Error("Multiple open tracking issues for this episode. Reconcile duplicates before claiming.");
     }
-    // Canonical order: open issues first, lowest issue number first.
-    matching.sort((a, b) => {
-      if (a.state !== b.state) return a.state === "open" ? -1 : 1;
-      return a.number - b.number;
-    });
+    if (matching.length > 1) {
+      throw new Error("Multiple tracking issues for this episode. Reconcile the original evidence and leases first.");
+    }
     return matching;
   }
 
@@ -1372,10 +1372,18 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
   private async ensureTrackingIssue(
     episodeKey: string,
     incident: CiIncident | undefined,
+    expectedIssueNumber?: number,
   ): Promise<{ issue: GitHubIssue; created: boolean; resolved: boolean }> {
     const matches = await this.findTrackingIssues(episodeKey);
     const openIssue = matches.find((issue) => issue.state === "open");
+    if (expectedIssueNumber !== undefined && matches[0]?.number !== expectedIssueNumber) {
+      throw new Error("Cannot confirm the expected tracking issue. Refresh status before claiming.");
+    }
     if (openIssue) {
+      if (!incident && expectedIssueNumber !== undefined) {
+        const current = await this.readOpenIssue(openIssue.number, episodeKey);
+        return { issue: current, created: false, resolved: false };
+      }
       if (incident) {
         const current = await this.readOpenIssue(openIssue.number, episodeKey);
         const existing = extractCiIncidentFromText(current.body ?? "");
@@ -1441,6 +1449,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       if (replayed.outcome?.kind === "verified-green") {
         return { issue: closedIssue, created: false, resolved: true };
       }
+      throw new Error("Closed tracker lacks verified recovery. Reopen the original issue before retrying.");
     }
 
     const url = `${this.apiBaseUrl}/repos/${this.repository}/issues`;
@@ -1474,7 +1483,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     const now = request.now ?? this.nowFn();
     const nowMs = now.getTime();
 
-    const { issue, resolved } = await this.ensureTrackingIssue(episodeKey, incident);
+    const { issue, resolved } = await this.ensureTrackingIssue(episodeKey, incident, request.expectedIssueNumber);
     if (resolved) {
       return deepFreeze({ acquired: false, reason: "already-resolved" });
     }
