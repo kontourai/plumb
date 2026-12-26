@@ -1634,7 +1634,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       ...(issue.html_url ? { issueUrl: issue.html_url } : {}),
     };
 
-    if (state.outcome?.kind === "verified-green" || (issue.state === "closed" && state.outcome)) {
+    if (state.outcome?.kind === "verified-green") {
       return deepFreeze({
         episodeKey,
         state: "resolved",
@@ -1681,6 +1681,9 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     }
 
     const outcome = buildOutcome(request.outcome, now);
+    if (request.closeIssue && outcome.kind !== "verified-green") {
+      throw new Error("Only verified-green can close a GitHub incident");
+    }
     const markerPayload: OutcomeMarkerPayload = {
       episodeKey,
       ...outcome,
@@ -1700,7 +1703,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     if (outcome.kind === "verified-green" && !canVerifyRecovery(posted, this.trustPolicy)) {
       throw new Error("GitHub comment author lacks recovery authority");
     }
-    const shouldClose = request.closeIssue ?? outcome.kind === "verified-green";
+    const shouldClose = outcome.kind === "verified-green" && request.closeIssue !== false;
     if (shouldClose && issue.state !== "closed") {
       const url = `${this.apiBaseUrl}/repos/${this.repository}/issues/${issue.number}`;
       await this.requestJson<GitHubIssue>("PATCH", url, `close issue #${issue.number}`, {

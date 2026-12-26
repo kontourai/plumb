@@ -1257,3 +1257,25 @@ test("GitHub recovery requires an unambiguous verifier comment and closed tracke
   issue.state = "closed";
   assert.equal((await store.status(episodeKey)).outcome?.kind, "verified-green");
 });
+
+test("worker proposals cannot close a tracker or resolve a manually closed issue", async () => {
+  const api = createMockGitHubApi();
+  const incident = makeIncident();
+  const episodeKey = incident.episodeKey;
+  const store = new GitHubIssueLeaseStore({
+    repository: incident.repository, token: "fixture", fetch: api.fetch,
+    apiBaseUrl: "https://api.github.test",
+  });
+  const claim = await store.claim({ episodeKey, incident, workerId: "one", workerKind: "station", ttlSeconds: 60 });
+  assert.ok(claim.acquired);
+  const proposal = { episodeKey, leaseToken: claim.lease.leaseToken, outcome: {kind: "fix-proposed" as const, summary: "proposed"} };
+  await assert.rejects(() => store.recordOutcome({...proposal, closeIssue: true}), /verified-green/);
+  const issue = api.issues[0]!;
+  assert.equal(issue.state, "open");
+  assert.equal(issue.comments.length, 1);
+  await store.recordOutcome(proposal);
+  issue.state = "closed";
+  const status = await store.status(episodeKey);
+  assert.notEqual(status.state, "resolved");
+  assert.equal(status.outcome?.kind, "fix-proposed");
+});

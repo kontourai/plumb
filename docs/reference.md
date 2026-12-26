@@ -363,7 +363,8 @@ import {
   marker. A verified recovery also requires a closed tracker and a trusted
   verifier login (`recoveryActors`, default `github-actions[bot]`). A worker
   summary cannot supply another marker. The verifier login identifies the
-  writer, not a specific workflow. Restrict repository issue write access
+  writer, not a specific workflow. A proposal cannot close an issue, and
+  manual closure alone does not resolve an episode. Restrict repository issue write access
   and validate the recovery run before posting.
 - `escalateCiIncident(incident, options)`: runs dedup, cooldown, and daily-cap
   guards (via `guards.stateDir` or `guardState` from
