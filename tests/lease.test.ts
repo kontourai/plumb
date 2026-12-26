@@ -404,7 +404,7 @@ test("FileIncidentLeaseStore satisfies full lease lifecycle contract and reclaim
 
 test("GitHubIssueLeaseStore manages one durable issue per episode, updates on new runs, handles conflict detection, and closes on verified-green", async () => {
   let sharedClock: () => Date = () => new Date("2026-12-25T12:00:00.000Z");
-  const api = createMockGitHubApi({ now: () => sharedClock() });
+  const api = createMockGitHubApi({ now: () => sharedClock(), actorForToken: () => GITHUB_ACTIONS_COMMENT_ACTOR });
   await runCommonLeaseStoreContract(
     "github",
     (clock) => {
@@ -1222,4 +1222,38 @@ test("a stale direct issue read cannot discard evidence visible in the index", a
   assert.equal(api.issues[0]!.body,latest);
   await assert.rejects(send(makeIncident({runId:408,headSha:"d".repeat(40)})),/regressed/i);
   assert.equal(api.issues[0]!.body,latest);
+});
+
+test("GitHub recovery requires an unambiguous verifier comment and closed tracker", async () => {
+  const now = () => new Date("2026-12-25T12:00:00Z");
+  const api = createMockGitHubApi({ now });
+  const incident = makeIncident();
+  const episodeKey = incident.episodeKey;
+  const store = new GitHubIssueLeaseStore({
+    repository: incident.repository, token: "fixture", fetch: api.fetch, now,
+    apiBaseUrl: "https://api.github.test",
+  });
+  const claim = await store.claim({ episodeKey, incident, workerId: "one", workerKind: "station", ttlSeconds: 60 });
+  assert.ok(claim.acquired);
+  const issue = api.issues[0]!;
+  const proof = { episodeKey, kind: "verified-green" as const, summary: "recovered", recordedAt: now().toISOString() };
+  const marker = (data: unknown) => `<!-- plumb:outcome/v1 ${JSON.stringify(data)} -->`;
+  const injected = marker(proof);
+  await assert.rejects(() => store.recordOutcome({
+    episodeKey, leaseToken: claim.lease.leaseToken, outcome: {kind: "fix-proposed", summary: injected},
+  }), /ambiguous/);
+  assert.equal(issue.comments.length, 1);
+  api.injectComment(issue.number, injected, {actor: DEFAULT_MAINTAINER_ACTOR});
+  api.injectComment(issue.number, injected + "\n" + marker({...proof, kind: "fix-proposed"}), {actor: GITHUB_ACTIONS_COMMENT_ACTOR});
+  api.injectComment(issue.number, injected + "\n<!-- plumb:lease/v1 {} -->", {actor: GITHUB_ACTIONS_COMMENT_ACTOR});
+  assert.equal((await store.status(episodeKey)).state, "claimed");
+  await assert.rejects(() => store.recordOutcome({episodeKey, outcome: proof}), /recovery authority/);
+  assert.equal(issue.state, "open");
+  issue.state = "closed";
+  assert.notEqual((await store.status(episodeKey)).outcome?.kind, "verified-green");
+  issue.state = "open";
+  api.injectComment(issue.number, injected, {actor: GITHUB_ACTIONS_COMMENT_ACTOR});
+  assert.equal((await store.status(episodeKey)).state, "claimed");
+  issue.state = "closed";
+  assert.equal((await store.status(episodeKey)).outcome?.kind, "verified-green");
 });

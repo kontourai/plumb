@@ -178,6 +178,8 @@ export interface GitHubIssueLeaseStoreOptions {
   readonly fetch?: typeof globalThis.fetch;
   readonly apiBaseUrl?: string;
   readonly label?: string;
+  /** Explicit verifier logins, in addition to general trust. Defaults to GitHub Actions. */
+  readonly recoveryActors?: readonly string[];
   readonly trustedActors?: readonly string[];
   readonly trustedAuthorAssociations?: readonly string[];
   readonly now?: () => Date;
@@ -814,6 +816,7 @@ interface GitHubComment {
 }
 
 interface GitHubActorTrustPolicy {
+  readonly recoveryActors: ReadonlySet<string>;
   readonly trustedActors: ReadonlySet<string>;
   readonly trustedAuthorAssociations: ReadonlySet<string>;
 }
@@ -1120,10 +1123,23 @@ function resolveMarkerTtlMs(leaseEvent: LeaseMarkerPayload): number {
   return Math.min(rawDiff, MAX_LEASE_TTL_SECONDS * 1000);
 }
 
+function canVerifyRecovery(comment: GitHubComment, policy: GitHubActorTrustPolicy): boolean {
+  return isTrustedGitHubActor(comment, {
+    ...policy, trustedActors: policy.recoveryActors, trustedAuthorAssociations: new Set(),
+  });
+}
+
+function singleEvent(body: string | null | undefined): boolean {
+  if (!body) return false;
+  const markers = body.match(/<!-- plumb:(?:lease|outcome)\/v1 /g);
+  return markers?.length === 1 && body.trimEnd().endsWith(MARKER_SUFFIX);
+}
+
 function replayIssueComments(
   comments: readonly GitHubComment[],
   episodeKey: string,
   trustPolicy: GitHubActorTrustPolicy,
+  closed = false,
 ): ReplayedComments {
   const sorted = comments
     .filter(
@@ -1139,6 +1155,7 @@ function replayIssueComments(
   let lastAppliedCommentId: number | undefined;
 
   for (const comment of sorted) {
+    if (!singleEvent(comment.body)) continue;
     const serverCreatedMs =
       typeof comment.created_at === "string" ? Date.parse(comment.created_at) : Number.NaN;
     const leaseEvent = parseLeaseMarker(comment.body, episodeKey);
@@ -1181,6 +1198,7 @@ function replayIssueComments(
 
     const outcome = parseOutcomeMarker(comment.body, episodeKey);
     if (outcome) {
+      if (outcome.kind === "verified-green" && (!closed || !canVerifyRecovery(comment, trustPolicy))) continue;
       latestOutcome = outcome;
       if (outcome.kind === "verified-green") {
         currentLease = undefined;
@@ -1215,6 +1233,11 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     this.apiBaseUrl = assertHttpUrl(options.apiBaseUrl ?? "https://api.github.com", "apiBaseUrl").replace(/\/+$/, "");
     this.label = assertSingleLine(options.label ?? DEFAULT_GITHUB_INCIDENT_LABEL, "label", 100);
     this.trustPolicy = {
+      recoveryActors: normalizeTrustSet(
+        options.recoveryActors ?? DEFAULT_TRUSTED_GITHUB_ACTORS,
+        "recoveryActors",
+        (value) => value.toLowerCase(),
+      ),
       trustedActors: normalizeTrustSet(
         options.trustedActors ?? DEFAULT_TRUSTED_GITHUB_ACTORS,
         "trustedActors",
@@ -1328,6 +1351,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
   }
 
   private async postComment(issueNumber: number, body: string): Promise<GitHubComment> {
+    if (!singleEvent(body)) throw new Error("Refusing an ambiguous GitHub incident comment");
     const url = `${this.apiBaseUrl}/repos/${this.repository}/issues/${issueNumber}/comments`;
     const { data } = await this.requestJson<GitHubComment>("POST", url, `post comment on issue #${issueNumber}`, {
       body,
@@ -1413,7 +1437,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     const closedIssue = matches[0];
     if (closedIssue) {
       const comments = await this.listComments(closedIssue.number);
-      const replayed = replayIssueComments(comments, episodeKey, this.trustPolicy);
+      const replayed = replayIssueComments(comments, episodeKey, this.trustPolicy, true);
       if (replayed.outcome?.kind === "verified-green") {
         return { issue: closedIssue, created: false, resolved: true };
       }
@@ -1604,7 +1628,7 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     if (!issue) return deepFreeze({ episodeKey, state: "unclaimed" });
 
     const comments = await this.listComments(issue.number);
-    const state = replayIssueComments(comments, episodeKey, this.trustPolicy);
+    const state = replayIssueComments(comments, episodeKey, this.trustPolicy, issue.state === "closed");
     const meta = {
       issueNumber: issue.number,
       ...(issue.html_url ? { issueUrl: issue.html_url } : {}),
@@ -1673,6 +1697,9 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     const posted = await this.postComment(issue.number, lines.join("\n"));
     this.assertTrustedWrittenActor(posted, "incident outcome comment");
 
+    if (outcome.kind === "verified-green" && !canVerifyRecovery(posted, this.trustPolicy)) {
+      throw new Error("GitHub comment author lacks recovery authority");
+    }
     const shouldClose = request.closeIssue ?? outcome.kind === "verified-green";
     if (shouldClose && issue.state !== "closed") {
       const url = `${this.apiBaseUrl}/repos/${this.repository}/issues/${issue.number}`;

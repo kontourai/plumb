@@ -359,7 +359,12 @@ import {
   (`DEFAULT_TRUSTED_GITHUB_ACTORS`, verified as a `Bot` account), customizable
   via `trustedActors` and `trustedAuthorAssociations`. Comments from untrusted
   actors are ignored, and self-writes by an untrusted actor or truncated/cross-origin
-  comment pagination fail closed.
+  comment pagination fail closed. A comment must carry one lease or outcome
+  marker. A verified recovery also requires a closed tracker and a trusted
+  verifier login (`recoveryActors`, default `github-actions[bot]`). A worker
+  summary cannot supply another marker. The verifier login identifies the
+  writer, not a specific workflow. Restrict repository issue write access
+  and validate the recovery run before posting.
 - `escalateCiIncident(incident, options)`: runs dedup, cooldown, and daily-cap
   guards (via `guards.stateDir` or `guardState` from
   `createIncidentGuardState()`), runs optional `confirm(incident)`, claims a
