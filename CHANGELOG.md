@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3](https://github.com/kontourai/plumb/compare/v0.3.2...v0.3.3) (2026-12-26)
+
+
+### Bug Fixes
+
+* **incident:** retain Node TAP assertions above the runner exit summary ([#58](https://github.com/kontourai/plumb/issues/58)) ([0af1d2f](https://github.com/kontourai/plumb/commit/0af1d2f56f6b9838ef78c32dfa779a33da87c6a8))
+
 ## [0.3.2](https://github.com/kontourai/plumb/compare/v0.3.1...v0.3.2) (2026-12-26)
 
 
