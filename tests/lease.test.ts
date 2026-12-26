@@ -1135,3 +1135,39 @@ test("escalateCiIncident invokes fallback when claim window expires or executor 
   assert.equal(fallbackOnExecError.outcome?.kind, "verified-green");
   assert.equal((await store.status(incident.episodeKey)).state, "resolved");
 });
+
+test("simultaneous first claims with delayed issue indexing cannot grant two leases", async () => {
+  const now = new Date("2026-12-25T12:00:00Z");
+  const api = createMockGitHubApi({ now: () => now });
+  const incident = makeIncident();
+  let hiddenReads = 4;
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    if (init?.method === "GET" && String(url).includes("/issues?") && hiddenReads-- > 0) {
+      return Response.json([]);
+    }
+    return api.fetch(url, init);
+  };
+  const results = await Promise.allSettled(["alice", "bob"].map((workerId) =>
+    new GitHubIssueLeaseStore({repository:incident.repository,token:"test",fetch,now:()=>now})
+      .claim({ incident, episodeKey:incident.episodeKey,workerId,workerKind:"test",ttlSeconds:60 })
+  ));
+  assert.equal(api.issues.length, 2);
+  assert.equal(results.filter(r=>r.status==="fulfilled" && r.value.acquired).length, 0);
+  assert.ok(results.every(r=>r.status==="rejected" && /multiple open/i.test(String(r.reason))));
+  assert.equal(api.issues.flatMap(i=>i.comments).length,0);
+});
+
+test("late failures preserve the newest run and all recovery job requirements", async () => {
+  const api = createMockGitHubApi();
+  const store = new GitHubIssueLeaseStore({repository:"kontourai/station",token:"test",fetch:api.fetch});
+  const send = (incident: CiIncident) => store.claim({ incident, episodeKey:incident.episodeKey,workerId:"intake",workerKind:"test",ttlSeconds:60 });
+  const old = makeIncident();
+  const latest = makeIncident({runId:405, headSha:"b".repeat(40),failedJobs:[{...old.failedJobs[0]!,name:"build"}]});
+  await send(old);
+  await send(latest);
+  await assert.rejects(send(old), /stale/i);
+  const packet = extractCiIncidentFromText(api.issues[0]!.body)!;
+  assert.equal(packet.runId,405);
+  assert.deepEqual(packet.failedJobs.map(j=>j.name),["build"]);
+  assert.deepEqual(Reflect.get(packet,"recoveryJobNames"),["build","test"]);
+});

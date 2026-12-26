@@ -58,6 +58,8 @@ export interface CiIncident {
   readonly runId: number;
   readonly runAttempt: number;
   readonly runUrl: string;
+  /** Union of outstanding failed job names across attempts in a tracking issue. */
+  readonly recoveryJobNames?: readonly string[];
   readonly failedJobs: readonly CiFailedJob[];
   readonly suspectCommits: readonly CiSuspectCommit[];
   readonly createdAt: string;
@@ -473,6 +475,14 @@ function validateAndBuildIncident(
     return { sha, subject };
   });
 
+  let recoveryJobNames: string[] | undefined;
+  if (candidate.recoveryJobNames !== undefined) {
+    if (!Array.isArray(candidate.recoveryJobNames) || candidate.recoveryJobNames.length > 100)
+      throw new Error("Invalid recovery job list");
+    recoveryJobNames = candidate.recoveryJobNames.map((name) =>
+      assertSingleLineText(name, "recoveryJobNames", MAX_SHORT_TEXT),
+    );
+  }
   const incident: CiIncident = {
     schemaVersion: CI_INCIDENT_SCHEMA_VERSION,
     id,
@@ -486,6 +496,7 @@ function validateAndBuildIncident(
     runId,
     runAttempt,
     runUrl,
+    ...(recoveryJobNames ? { recoveryJobNames } : {}),
     failedJobs,
     suspectCommits,
     createdAt,

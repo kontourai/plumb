@@ -332,7 +332,15 @@ import {
 - `InMemoryIncidentLeaseStore`: deterministic in-memory store for tests.
 - `FileIncidentLeaseStore`: exclusive-lockfile (`O_EXCL`) and atomic-rename
   local store with TTL expiry takeover.
-- `GitHubIssueLeaseStore`: maintains one durable tracking issue per `episodeKey`
+- `GitHubIssueLeaseStore` requires one visible open issue per `episodeKey`.
+  A creator retries label-index reads and verifies identity after the claim.
+  Duplicate open issues, truncated issue listings and unconfirmed creation
+  require intervention. Serialize intake per repository because GitHub issue
+  listings lack atomic create-if-absent semantics. The newest run ID and
+  attempt own the packet. The optional `recoveryJobNames` holds up to 100
+  distinct outstanding names, including failures from delayed packets. A stale
+  packet cannot acquire a lease. Consumers must check those names as well as
+  the latest failed jobs. The store uses a tracking issue
   (labeled `plumb:ci-incident` by default) embedding the `ci-incident/v1`
   marker, records claims/heartbeats/releases as bounded marker comments with
   post-write read-back conflict detection using monotonic comment IDs and

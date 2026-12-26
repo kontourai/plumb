@@ -301,6 +301,10 @@ incident collection from worker ownership so both hosts share one contract:
      timestamps, enforces actor trust (defaulting to `OWNER`/`MEMBER`/`COLLABORATOR`
      and `github-actions[bot]`, ignoring untrusted commenters), and closes the
      tracking issue when an outcome is recorded as `verified-green`.
+     Serialize intake, then let workers contend on the visible issue. The
+     store refuses visible duplicates and waits for issue indexing. GitHub
+     does not guarantee linearizable reads. A delayed run cannot supersede a
+     newer packet or remove earlier failed jobs from recovery requirements.
 5. **Guarded incident escalation (`escalateCiIncident`)**: checks Plumb's
    deduplication (`episodeKey:headSha`), per-episode cooldown, and daily cap
    guards first; runs an optional `confirm` hook using the same

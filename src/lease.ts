@@ -1,3 +1,4 @@
+import { setTimeout as delay } from "node:timers/promises";
 import { createHash, randomBytes } from "node:crypto";
 import {
   closeSync,
@@ -1292,6 +1293,10 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       }
       nextUrl = parseNextLink(headers.get("link"), this.apiBaseUrl, currentUrl);
     }
+    if (nextUrl) throw new Error("Refusing to select a tracking issue from truncated history");
+    if (matching.filter(issue => issue.state === "open").length > 1) {
+      throw new Error("Multiple open tracking issues for this episode. Reconcile duplicates before claiming.");
+    }
     // Canonical order: open issues first, lowest issue number first.
     matching.sort((a, b) => {
       if (a.state !== b.state) return a.state === "open" ? -1 : 1;
@@ -1339,18 +1344,33 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     if (openIssue) {
       if (incident) {
         const existing = extractCiIncidentFromText(openIssue.body ?? "");
-        const needsUpdate =
-          !existing ||
-          existing.runId !== incident.runId ||
-          existing.runAttempt !== incident.runAttempt ||
-          existing.headSha !== incident.headSha;
+        if (existing && (existing.runId === incident.runId && existing.headSha !== incident.headSha ||
+            existing.repository !== incident.repository || existing.workflowPath !== incident.workflowPath ||
+            existing.branch !== incident.branch)) {
+          throw new Error("Conflicting incident identity");
+        }
+        const stale = existing && (incident.runId < existing.runId ||
+          (incident.runId === existing.runId && incident.runAttempt < existing.runAttempt));
+        const latest = stale ? existing : incident;
+        const recoveryJobNames = [...new Set([
+          ...(existing?.recoveryJobNames ?? []),
+          ...(existing?.failedJobs ?? []).map(job => job.name),
+          ...(incident.recoveryJobNames ?? []),
+          ...incident.failedJobs.map(job => job.name),
+        ])].sort();
+        const needsUpdate = !existing || existing.runId !== latest.runId ||
+          existing.runAttempt !== latest.runAttempt ||
+          recoveryJobNames.some(name => !(existing.recoveryJobNames ?? existing.failedJobs.map(job => job.name)).includes(name));
         if (needsUpdate) {
+          const packet = parseCiIncident({ ...latest, recoveryJobNames });
           const url = `${this.apiBaseUrl}/repos/${this.repository}/issues/${openIssue.number}`;
           const { data } = await this.requestJson<GitHubIssue>("PATCH", url, `update issue #${openIssue.number}`, {
-            body: renderTrackingIssueBody(episodeKey, incident),
+            body: renderTrackingIssueBody(episodeKey, packet),
           });
+          if (stale) throw new Error("Stale incident cannot acquire an execution lease");
           return { issue: data, created: false, resolved: false };
         }
+        if (stale) throw new Error("Stale incident cannot acquire an execution lease");
       }
       return { issue: openIssue, created: false, resolved: false };
     }
@@ -1371,8 +1391,16 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       labels: [this.label],
     });
     this.assertTrustedWrittenActor(createdIssue, "tracking issue");
-    const canonical = (await this.findTrackingIssues(episodeKey)).find((issue) => issue.state === "open") ?? createdIssue;
-    return { issue: canonical, created: true, resolved: false };
+    // An issue creation response proves existence, not canonical ownership.
+    // Retry reads only. A competing issue or an invisible write grants no lease.
+    for (const ms of [0, 250, 500, 1000, 2000, 4000, 8000, 8000]) {
+      if (ms) await delay(ms);
+      const canonical = (await this.findTrackingIssues(episodeKey)).find(issue => issue.state === "open");
+      if (canonical?.number === createdIssue.number) {
+        return { issue: canonical, created: true, resolved: false };
+      }
+    }
+    throw new Error("Cannot verify tracking issue in the GitHub label index");
   }
 
   async claim(request: ClaimLeaseRequest): Promise<LeaseClaimResult> {
@@ -1432,7 +1460,8 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     }
     if (
       afterState.lease?.leaseToken === lease.leaseToken &&
-      afterState.lastAppliedCommentId === posted.id
+      afterState.lastAppliedCommentId === posted.id &&
+      (await this.findTrackingIssues(episodeKey)).find(candidate => candidate.state === "open")?.number === issue.number
     ) {
       return deepFreeze({ acquired: true, lease: afterState.lease });
     }
