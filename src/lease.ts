@@ -1355,6 +1355,21 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
       if (incident) {
         const current = await this.readOpenIssue(openIssue.number, episodeKey);
         const existing = extractCiIncidentFromText(current.body ?? "");
+        const listed = extractCiIncidentFromText(openIssue.body ?? "");
+        const known = new Set([
+          ...(existing?.recoveryJobNames ?? []),
+          ...(existing?.failedJobs ?? []).map(job => job.name),
+        ]);
+        if (listed && (!existing || existing.runId < listed.runId ||
+            (existing.runId === listed.runId &&
+              (existing.runAttempt < listed.runAttempt || existing.headSha !== listed.headSha)) ||
+            existing.episodeKey !== listed.episodeKey || existing.repository !== listed.repository ||
+            existing.workflowPath !== listed.workflowPath || existing.branch !== listed.branch ||
+            (listed.recoveryEvidenceIncomplete && !existing.recoveryEvidenceIncomplete) ||
+            listed.failedJobs.some(job => !known.has(job.name)) ||
+            listed.recoveryJobNames?.some(name => !known.has(name)))) {
+          throw new Error("Direct tracking issue read regressed from the indexed evidence");
+        }
         if (existing && (existing.runId === incident.runId && existing.headSha !== incident.headSha ||
             existing.repository !== incident.repository || existing.workflowPath !== incident.workflowPath ||
             existing.branch !== incident.branch)) {

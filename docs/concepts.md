@@ -305,6 +305,7 @@ incident collection from worker ownership so both hosts share one contract:
      store refuses visible duplicates and waits for issue indexing. GitHub
      does not guarantee linearizable reads. A delayed run cannot supersede a
      newer packet or remove earlier failed jobs from recovery requirements.
+     If the direct issue read regresses from the index, no update is attempted.
      A partial job inventory requires manual review even if all retained log
      excerpts correspond to checks that now pass.
 5. **Guarded incident escalation (`escalateCiIncident`)**: checks Plumb's

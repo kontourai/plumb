@@ -1200,3 +1200,26 @@ test("GitHub merges against direct read and refuses a PATCH not confirmed by dir
   hidePatch = true;
   await assert.rejects(send(makeIncident({runId:408,headSha:"d".repeat(40)})),/confirm/i);
 });
+
+test("a stale direct issue read cannot discard evidence visible in the index", async () => {
+  const api = createMockGitHubApi();
+  let directBody: string | undefined;
+  const fetch:typeof globalThis.fetch=async(input,init)=>{
+    if (init?.method==="GET" && directBody && String(input).endsWith("/issues/1")) {
+      return Response.json({...api.issues[0]!,body:directBody});
+    }
+    return api.fetch(input,init);
+  };
+  const store = new GitHubIssueLeaseStore({repository:"kontourai/station",token:"test",fetch});
+  const send=(incident:CiIncident)=>store.claim({episodeKey:incident.episodeKey,workerId:"intake",workerKind:"test",ttlSeconds:60,incident});
+  const original=makeIncident();
+  await send(original);
+  const previous=api.issues[0]!.body;
+  await send(makeIncident({runId:407,headSha:"b".repeat(40),failedJobs:[{...original.failedJobs[0]!,name:"build"}]}));
+  const latest=api.issues[0]!.body;
+  directBody=previous;
+  await assert.rejects(send(makeIncident({runId:406,headSha:"c".repeat(40)})),/regressed/i);
+  assert.equal(api.issues[0]!.body,latest);
+  await assert.rejects(send(makeIncident({runId:408,headSha:"d".repeat(40)})),/regressed/i);
+  assert.equal(api.issues[0]!.body,latest);
+});

@@ -344,6 +344,7 @@ import {
   A missing count, truncated evidence or an unverified fallback attempt sets
   `recoveryEvidenceIncomplete`. Never automatically close such an episode.
   Direct issue reads bracket updates and verify the stored requirements.
+  A direct read that loses evidence present in the index blocks the update.
   The store uses a tracking issue
   (labeled `plumb:ci-incident` by default) embedding the `ci-incident/v1`
   marker, records claims/heartbeats/releases as bounded marker comments with
