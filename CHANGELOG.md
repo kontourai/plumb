@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/kontourai/plumb/compare/v0.3.1...v0.3.2) (2026-12-26)
+
+
+### Bug Fixes
+
+* **incident,lease:** prove previous green ancestry and harden GitHub lease claims ([#55](https://github.com/kontourai/plumb/issues/55)) ([e8b7161](https://github.com/kontourai/plumb/commit/e8b7161b73edac6f3816fdf2045754c3a4718319))
+
 ## [0.3.1](https://github.com/kontourai/plumb/compare/v0.3.0...v0.3.1) (2026-12-25)
 
 
