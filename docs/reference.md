@@ -340,7 +340,11 @@ import {
   attempt own the packet. The optional `recoveryJobNames` holds up to 100
   distinct outstanding names, including failures from delayed packets. A stale
   packet cannot acquire a lease. Consumers must check those names as well as
-  the latest failed jobs. The store uses a tracking issue
+  the latest failed jobs. The collector checks up to ten pages of 100 jobs.
+  A missing count, truncated evidence or an unverified fallback attempt sets
+  `recoveryEvidenceIncomplete`. Never automatically close such an episode.
+  Direct issue reads bracket updates and verify the stored requirements.
+  The store uses a tracking issue
   (labeled `plumb:ci-incident` by default) embedding the `ci-incident/v1`
   marker, records claims/heartbeats/releases as bounded marker comments with
   post-write read-back conflict detection using monotonic comment IDs and

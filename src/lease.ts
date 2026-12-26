@@ -1335,6 +1335,16 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     return data;
   }
 
+  private async readOpenIssue(number: number, episodeKey: string): Promise<GitHubIssue> {
+    const url = `${this.apiBaseUrl}/repos/${this.repository}/issues/${number}`;
+    const { data } = await this.requestJson<GitHubIssue>("GET", url, `read issue #${number}`);
+    if (data.number !== number || data.state !== "open" || data.pull_request ||
+        !isTrustedGitHubActor(data, this.trustPolicy) || extractEpisodeKeyFromIssueBody(data.body) !== episodeKey) {
+      throw new Error("Cannot confirm open tracking issue identity");
+    }
+    return data;
+  }
+
   private async ensureTrackingIssue(
     episodeKey: string,
     incident: CiIncident | undefined,
@@ -1343,7 +1353,8 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
     const openIssue = matches.find((issue) => issue.state === "open");
     if (openIssue) {
       if (incident) {
-        const existing = extractCiIncidentFromText(openIssue.body ?? "");
+        const current = await this.readOpenIssue(openIssue.number, episodeKey);
+        const existing = extractCiIncidentFromText(current.body ?? "");
         if (existing && (existing.runId === incident.runId && existing.headSha !== incident.headSha ||
             existing.repository !== incident.repository || existing.workflowPath !== incident.workflowPath ||
             existing.branch !== incident.branch)) {
@@ -1358,15 +1369,24 @@ export class GitHubIssueLeaseStore implements IncidentLeaseStore {
           ...(incident.recoveryJobNames ?? []),
           ...incident.failedJobs.map(job => job.name),
         ])].sort();
-        const needsUpdate = !existing || existing.runId !== latest.runId ||
+        const incomplete = existing?.recoveryEvidenceIncomplete || incident.recoveryEvidenceIncomplete ||
+          recoveryJobNames.length > 100;
+        const needsUpdate = !existing || (incomplete && !existing.recoveryEvidenceIncomplete) || existing.runId !== latest.runId ||
           existing.runAttempt !== latest.runAttempt ||
           recoveryJobNames.some(name => !(existing.recoveryJobNames ?? existing.failedJobs.map(job => job.name)).includes(name));
         if (needsUpdate) {
-          const packet = parseCiIncident({ ...latest, recoveryJobNames });
+          const packet = parseCiIncident({
+            ...latest, recoveryJobNames: recoveryJobNames.slice(0, 100),
+            ...(incomplete ? { recoveryEvidenceIncomplete: true } : {}),
+          });
           const url = `${this.apiBaseUrl}/repos/${this.repository}/issues/${openIssue.number}`;
-          const { data } = await this.requestJson<GitHubIssue>("PATCH", url, `update issue #${openIssue.number}`, {
+          await this.requestJson<GitHubIssue>("PATCH", url, `update issue #${openIssue.number}`, {
             body: renderTrackingIssueBody(episodeKey, packet),
           });
+          const data = await this.readOpenIssue(openIssue.number, episodeKey);
+          if (JSON.stringify(extractCiIncidentFromText(data.body ?? "")) !== JSON.stringify(packet)) {
+            throw new Error("Could not confirm persisted recovery requirements");
+          }
           if (stale) throw new Error("Stale incident cannot acquire an execution lease");
           return { issue: data, created: false, resolved: false };
         }

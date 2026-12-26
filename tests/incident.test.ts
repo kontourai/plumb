@@ -982,3 +982,20 @@ test("collectGitHubCiIncident fails closed to lastGreenSha=null when only future
   assert.equal(case3.lastGreenSha, null);
   assert.equal(runsQueried, false);
 });
+
+test("paginated failures remain recovery requirements beyond the log cap", async () => {
+  const jobs = Array.from({length:101},(_,i)=>({id:i+1,name:"job-"+i,conclusion:i<21 || i===100?"failure":"success"}));
+  const read = async (short: boolean) => collectGitHubCiIncident({
+    repository:"kontourai/station",runId:500,maxLogTailBytes:0,fetch:async input=>{
+      const url = String(input);
+      if (url.endsWith("/actions/runs/500")) return Response.json({head_branch:"main",head_sha:"a".repeat(40),path:".github/workflows/ci.yml"});
+      if (url.includes("/jobs?")) return Response.json({total_count:jobs.length,jobs:url.includes("page=2") ? (short?[]:jobs.slice(100)) : jobs.slice(0,100)});
+      throw Error(url);
+    }
+  });
+  const packet=await read(false);
+  assert.equal(packet.failedJobs.length,20);
+  assert.equal(Reflect.get(packet,"recoveryJobNames")?.length,22);
+  assert.ok(Reflect.get(packet,"recoveryJobNames")?.includes("job-100"));
+  assert.equal(Reflect.get(await read(true),"recoveryEvidenceIncomplete"),true);
+});

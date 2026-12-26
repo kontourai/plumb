@@ -130,6 +130,10 @@ function createMockGitHubApi(options?: {
     }
 
     const issueMatch = /^\/repos\/kontourai\/station\/issues\/(\d+)$/.exec(url.pathname);
+    if (issueMatch && method === "GET") {
+      const issue = issues.find(row => row.number === Number(issueMatch[1]));
+      return issue ? Response.json(issue) : new Response("Not Found", { status:404 });
+    }
     if (issueMatch && method === "PATCH") {
       const num = Number(issueMatch[1]);
       const issue = issues.find((entry) => entry.number === num);
@@ -1170,4 +1174,29 @@ test("late failures preserve the newest run and all recovery job requirements", 
   assert.equal(packet.runId,405);
   assert.deepEqual(packet.failedJobs.map(j=>j.name),["build"]);
   assert.deepEqual(Reflect.get(packet,"recoveryJobNames"),["build","test"]);
+});
+
+test("GitHub merges against direct read and refuses a PATCH not confirmed by direct read", async () => {
+  const api = createMockGitHubApi();
+  const original=makeIncident();
+  let staleBody = "";
+  let hidePatch = false;
+  const fetch:typeof globalThis.fetch=async(input,init)=>{
+    const url = String(input);
+    if (init?.method==="GET" && staleBody && (url.includes("/issues?") || (hidePatch && url.endsWith("/issues/1")))){
+      const issue = {...api.issues[0]!,body:staleBody};
+      return Response.json(url.endsWith("/issues/1") ? issue : [issue]);
+    }
+    return api.fetch(input,init);
+  };
+  const store = new GitHubIssueLeaseStore({repository:original.repository,token:"test",fetch});
+  const send=(incident:CiIncident)=>store.claim({episodeKey:incident.episodeKey,workerId:"intake",workerKind:"test",ttlSeconds:60,incident});
+  await send(original);
+  staleBody=api.issues[0]!.body;
+  await send(makeIncident({runId:407, headSha:"b".repeat(40)}));
+  await assert.rejects(send(makeIncident({runId:406,headSha:"c".repeat(40)})),/stale/i);
+  assert.equal(extractCiIncidentFromText(api.issues[0]!.body)?.runId,407);
+  staleBody = api.issues[0]!.body;
+  hidePatch = true;
+  await assert.rejects(send(makeIncident({runId:408,headSha:"d".repeat(40)})),/confirm/i);
 });

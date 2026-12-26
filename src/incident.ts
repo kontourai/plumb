@@ -60,6 +60,7 @@ export interface CiIncident {
   readonly runUrl: string;
   /** Union of outstanding failed job names across attempts in a tracking issue. */
   readonly recoveryJobNames?: readonly string[];
+  readonly recoveryEvidenceIncomplete?: true;
   readonly failedJobs: readonly CiFailedJob[];
   readonly suspectCommits: readonly CiSuspectCommit[];
   readonly createdAt: string;
@@ -77,6 +78,8 @@ export interface CreateCiIncidentInput {
   readonly runId: number;
   readonly runAttempt?: number;
   readonly runUrl: string;
+  readonly recoveryJobNames?: readonly string[];
+  readonly recoveryEvidenceIncomplete?: true;
   readonly failedJobs: readonly {
     readonly id: number;
     readonly name: string;
@@ -497,6 +500,7 @@ function validateAndBuildIncident(
     runAttempt,
     runUrl,
     ...(recoveryJobNames ? { recoveryJobNames } : {}),
+    ...(candidate.recoveryEvidenceIncomplete ? { recoveryEvidenceIncomplete: true } : {}),
     failedJobs,
     suspectCommits,
     createdAt,
@@ -569,6 +573,8 @@ export function createCiIncident(input: CreateCiIncidentInput): CiIncident {
       runId,
       runAttempt,
       runUrl: input.runUrl,
+      recoveryJobNames: input.recoveryJobNames,
+      recoveryEvidenceIncomplete: input.recoveryEvidenceIncomplete,
       failedJobs: input.failedJobs,
       suspectCommits: input.suspectCommits,
       createdAt,
@@ -940,33 +946,32 @@ export async function collectGitHubCiIncident(options: CollectGitHubCiIncidentOp
   );
 
   // 2. Fetch failed jobs and bounded log tails.
-  let jobsRes = runAttempt > 1
-    ? await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
-        fetchImpl,
-        `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/attempts/${runAttempt}/jobs?per_page=100`,
-        token,
-        "workflow run attempt jobs",
-      )
-    : await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
-        fetchImpl,
-        `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/jobs?per_page=100`,
-        token,
-        "workflow run jobs",
-      );
+  type JobsPage = { total_count?: number; jobs?: GitHubJob[] };
+  const runsUrl = `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}`;
+  let jobsUrl = runAttempt > 1 ? `${runsUrl}/attempts/${runAttempt}/jobs?per_page=100` : `${runsUrl}/jobs?per_page=100`;
+  let jobsRes = await fetchGitHubJson<JobsPage>(fetchImpl, jobsUrl, token, "workflow run jobs");
+  let incomplete = false;
   if (runAttempt > 1 && jobsRes.status === 404) {
-    jobsRes = await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
-      fetchImpl,
-      `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/jobs?per_page=100`,
-      token,
-      "workflow run jobs",
-    );
+    incomplete = true;
+    jobsUrl = `${runsUrl}/jobs?per_page=100`;
+    jobsRes = await fetchGitHubJson<JobsPage>(fetchImpl, jobsUrl, token, "workflow run jobs");
   }
-  if (!jobsRes.data) {
+  if (!Array.isArray(jobsRes.data?.jobs)) {
     throw new Error(`Failed to fetch jobs for workflow run ${runId} (HTTP ${jobsRes.status})`);
   }
-  const rawFailedJobs = (jobsRes.data.jobs ?? [])
-    .filter((job) => typeof job.conclusion === "string" && FAILED_CONCLUSIONS.has(job.conclusion))
-    .slice(0, maxFailedJobs);
+  const allJobs = [...jobsRes.data.jobs];
+  const total = jobsRes.data.total_count;
+  for (let page = 2; total !== undefined && allJobs.length < total && page <= 10; page++) {
+    const next = await fetchGitHubJson<JobsPage>(fetchImpl, `${jobsUrl}&page=${page}`, token, "workflow run jobs");
+    if (!Array.isArray(next.data?.jobs) || !next.data.jobs.length || next.data.total_count !== total) break;
+    allJobs.push(...next.data.jobs);
+  }
+  const failures = allJobs.filter(job => typeof job.conclusion === "string" && FAILED_CONCLUSIONS.has(job.conclusion));
+  const names = [...new Set(failures.map(job => sanitizeTextForJson(job.name || "", MAX_SHORT_TEXT)))];
+  incomplete ||= total !== allJobs.length || new Set(allJobs.map(job => job.id)).size !== allJobs.length ||
+    failures.length === 0 || names.length > 100 || names.some(name => !name) ||
+    failures.some(job => job.name !== sanitizeTextForJson(job.name || "", MAX_SHORT_TEXT));
+  const rawFailedJobs = failures.slice(0, maxFailedJobs);
 
   const failedJobs: CiFailedJob[] = [];
   for (const job of rawFailedJobs) {
@@ -1128,6 +1133,8 @@ export async function collectGitHubCiIncident(options: CollectGitHubCiIncidentOp
     runId,
     runAttempt,
     runUrl,
+    ...(incomplete ? {recoveryEvidenceIncomplete: true as const} : {}),
+    ...(failures.length > maxFailedJobs ? { recoveryJobNames: names.filter(Boolean).slice(0,100) } : {}),
     failedJobs,
     suspectCommits,
     createdAt: options.createdAt ?? run.created_at ?? new Date().toISOString(),
