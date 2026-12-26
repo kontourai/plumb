@@ -301,7 +301,9 @@ incident collection from worker ownership so both hosts share one contract:
      timestamps, enforces actor trust (defaulting to `OWNER`/`MEMBER`/`COLLABORATOR`
      and `github-actions[bot]`, ignoring untrusted commenters), and closes the
      tracking issue when an outcome is recorded as `verified-green`.
-     Serialize intake, then let workers contend on the visible issue. The
+     Serialize intake, then bind workers to the visible issue using
+     `expectedIssueNumber`. Manual closure without verifier evidence blocks
+     further claims. Reopen the original issue to preserve its history. The
      store refuses visible duplicates and waits for issue indexing. GitHub
      does not guarantee linearizable reads. A delayed run cannot supersede a
      newer packet or remove earlier failed jobs from recovery requirements.
