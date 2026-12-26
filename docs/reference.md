@@ -305,9 +305,13 @@ import {
 - `collectGitHubCiIncident({ repository, runId, token?, fetch?, apiBaseUrl?, maxLogTailBytes? })`:
   collects workflow run metadata, failed jobs/steps, streaming bounded log
   excerpts via `extractFailedLogExcerpt` over a bounded sliding window (without
-  forwarding `Authorization` across redirects and redacting `token`), last
-  green SHA on the same branch and workflow, and `lastGreenSha...headSha`
-  suspect commits with extracted PR numbers.
+  forwarding `Authorization` across redirects and redacting `token`), the most
+  recent preceding successful run SHA matching the same workflow, branch,
+  repository, and trigger event across paginated history whose commit is proven
+  via GitHub Compare (`status: "ahead"`, `behind_by: 0`, `ahead_by > 0`) to be
+  a strict Git ancestor of `headSha` (failing closed to `lastGreenSha: null`
+  whenever chronology, metadata, or ancestry cannot be proven), and
+  `lastGreenSha...headSha` suspect commits with extracted PR numbers.
 
 ### Incident leases and escalation (`@kontourai/plumb/lease`)
 
@@ -328,11 +332,31 @@ import {
 - `InMemoryIncidentLeaseStore`: deterministic in-memory store for tests.
 - `FileIncidentLeaseStore`: exclusive-lockfile (`O_EXCL`) and atomic-rename
   local store with TTL expiry takeover.
-- `GitHubIssueLeaseStore`: maintains one durable tracking issue per `episodeKey`
+- `GitHubIssueLeaseStore` requires one visible open issue per `episodeKey`.
+  A creator retries label-index reads and verifies identity after the claim.
+  Duplicate open issues, truncated issue listings and unconfirmed creation
+  require intervention. Serialize intake per repository because GitHub issue
+  listings lack atomic create-if-absent semantics. The newest run ID and
+  attempt own the packet. The optional `recoveryJobNames` holds up to 100
+  distinct outstanding names, including failures from delayed packets. A stale
+  packet cannot acquire a lease. Consumers must check those names as well as
+  the latest failed jobs. The collector checks up to ten pages of 100 jobs.
+  A missing count, truncated evidence or an unverified fallback attempt sets
+  `recoveryEvidenceIncomplete`. Never automatically close such an episode.
+  Direct issue reads bracket updates and verify the stored requirements.
+  A direct read that loses evidence present in the index blocks the update.
+  The store uses a tracking issue
   (labeled `plumb:ci-incident` by default) embedding the `ci-incident/v1`
   marker, records claims/heartbeats/releases as bounded marker comments with
-  post-write comment-order conflict detection, and closes the issue on
-  `verified-green`.
+  post-write read-back conflict detection using monotonic comment IDs and
+  authoritative GitHub server timestamps (`comment.created_at`), and closes the
+  issue on `verified-green`. Only issues and comments from trusted GitHub actors
+  are honored: by default, `OWNER`, `MEMBER`, and `COLLABORATOR` associations
+  (`DEFAULT_TRUSTED_GITHUB_AUTHOR_ASSOCIATIONS`) plus `github-actions[bot]`
+  (`DEFAULT_TRUSTED_GITHUB_ACTORS`, verified as a `Bot` account), customizable
+  via `trustedActors` and `trustedAuthorAssociations`. Comments from untrusted
+  actors are ignored, and self-writes by an untrusted actor or truncated/cross-origin
+  comment pagination fail closed.
 - `escalateCiIncident(incident, options)`: runs dedup, cooldown, and daily-cap
   guards (via `guards.stateDir` or `guardState` from
   `createIncidentGuardState()`), runs optional `confirm(incident)`, claims a

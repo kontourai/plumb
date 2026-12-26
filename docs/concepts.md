@@ -274,10 +274,12 @@ incident collection from worker ownership so both hosts share one contract:
    queries the GitHub REST API (using `fetch`) for a failing workflow run,
    its failed jobs and failed steps, bounded UTF-8 log tails (never forwarding
    the API token across log download redirects and redacting it if echoed), the
-   last green run SHA on the same branch and workflow, and the compare commit
-   range (`lastGreenSha...headSha`) with extracted PR numbers. Returned
-   `CiIncident` objects are deeply frozen and bounded to fit inside a single
-   GitHub issue body.
+   most recent preceding successful run SHA matching the same workflow, branch,
+   repository, and event across paginated history with strict Git ancestry
+   proven via GitHub Compare (or `lastGreenSha: null` when unprovable), and the
+   compare commit range (`lastGreenSha...headSha`) with extracted PR numbers.
+   Returned `CiIncident` objects are deeply frozen and bounded to fit inside a
+   single GitHub issue body.
 2. **Durable markers**: `formatCiIncidentMarker` serializes a validated
    `CiIncident` into a deterministic HTML-comment marker
    (`<!-- plumb:ci-incident/v1 ... -->`) with angle brackets escaped as JSON
@@ -295,8 +297,17 @@ incident collection from worker ownership so both hosts share one contract:
    - `GitHubIssueLeaseStore` creates or updates one durable tracking issue per
      `episodeKey` embedding the `ci-incident/v1` marker, coordinates claims,
      heartbeats, and releases via structured marker comments with post-write
-     comment-order conflict detection, and closes the tracking issue when an
-     outcome is recorded as `verified-green`.
+     read-back conflict detection over monotonic comment IDs and GitHub server
+     timestamps, enforces actor trust (defaulting to `OWNER`/`MEMBER`/`COLLABORATOR`
+     and `github-actions[bot]`, ignoring untrusted commenters), and closes the
+     tracking issue when an outcome is recorded as `verified-green`.
+     Serialize intake, then let workers contend on the visible issue. The
+     store refuses visible duplicates and waits for issue indexing. GitHub
+     does not guarantee linearizable reads. A delayed run cannot supersede a
+     newer packet or remove earlier failed jobs from recovery requirements.
+     If the direct issue read regresses from the index, no update is attempted.
+     A partial job inventory requires manual review even if all retained log
+     excerpts correspond to checks that now pass.
 5. **Guarded incident escalation (`escalateCiIncident`)**: checks Plumb's
    deduplication (`episodeKey:headSha`), per-episode cooldown, and daily cap
    guards first; runs an optional `confirm` hook using the same

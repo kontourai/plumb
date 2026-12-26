@@ -16,6 +16,8 @@ const MAX_API_JSON_BYTES = 4 * 1024 * 1024;
 const MAX_LOG_DOWNLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_LOG_ANALYSIS_WINDOW_BYTES = 512 * 1024;
 const MAX_MARKER_SCAN_OCCURRENCES = 16;
+const MAX_GREEN_RUN_PAGES = 10;
+const MAX_COMPARE_PROBES = 15;
 const ERROR_CONTEXT_BEFORE_LINES = 20;
 const ERROR_CONTEXT_AFTER_LINES = 40;
 const MAX_ANCHOR_ERROR_LOOKBACK_LINES = 60;
@@ -56,6 +58,9 @@ export interface CiIncident {
   readonly runId: number;
   readonly runAttempt: number;
   readonly runUrl: string;
+  /** Union of outstanding failed job names across attempts in a tracking issue. */
+  readonly recoveryJobNames?: readonly string[];
+  readonly recoveryEvidenceIncomplete?: true;
   readonly failedJobs: readonly CiFailedJob[];
   readonly suspectCommits: readonly CiSuspectCommit[];
   readonly createdAt: string;
@@ -73,6 +78,8 @@ export interface CreateCiIncidentInput {
   readonly runId: number;
   readonly runAttempt?: number;
   readonly runUrl: string;
+  readonly recoveryJobNames?: readonly string[];
+  readonly recoveryEvidenceIncomplete?: true;
   readonly failedJobs: readonly {
     readonly id: number;
     readonly name: string;
@@ -471,6 +478,14 @@ function validateAndBuildIncident(
     return { sha, subject };
   });
 
+  let recoveryJobNames: string[] | undefined;
+  if (candidate.recoveryJobNames !== undefined) {
+    if (!Array.isArray(candidate.recoveryJobNames) || candidate.recoveryJobNames.length > 100)
+      throw new Error("Invalid recovery job list");
+    recoveryJobNames = candidate.recoveryJobNames.map((name) =>
+      assertSingleLineText(name, "recoveryJobNames", MAX_SHORT_TEXT),
+    );
+  }
   const incident: CiIncident = {
     schemaVersion: CI_INCIDENT_SCHEMA_VERSION,
     id,
@@ -484,6 +499,8 @@ function validateAndBuildIncident(
     runId,
     runAttempt,
     runUrl,
+    ...(recoveryJobNames ? { recoveryJobNames } : {}),
+    ...(candidate.recoveryEvidenceIncomplete ? { recoveryEvidenceIncomplete: true } : {}),
     failedJobs,
     suspectCommits,
     createdAt,
@@ -556,6 +573,8 @@ export function createCiIncident(input: CreateCiIncidentInput): CiIncident {
       runId,
       runAttempt,
       runUrl: input.runUrl,
+      recoveryJobNames: input.recoveryJobNames,
+      recoveryEvidenceIncomplete: input.recoveryEvidenceIncomplete,
       failedJobs: input.failedJobs,
       suspectCommits: input.suspectCommits,
       createdAt,
@@ -729,10 +748,15 @@ interface GitHubWorkflowRun {
   name?: string;
   path?: string;
   workflow_id?: number;
-  head_branch?: string;
+  event?: string;
+  head_branch?: string | null;
   head_sha?: string;
+  head_repository?: {
+    full_name?: string;
+  } | null;
   run_attempt?: number;
   html_url?: string;
+  status?: string | null;
   conclusion?: string | null;
   created_at?: string;
   head_commit?: {
@@ -760,20 +784,67 @@ interface GitHubCompareCommit {
   };
 }
 
+interface GitHubCompareResponse {
+  status?: string;
+  ahead_by?: number;
+  behind_by?: number;
+  total_commits?: number;
+  commits?: GitHubCompareCommit[];
+}
+
+function parseSameOriginNextLink(
+  linkHeader: string | null,
+  apiBaseUrl: string,
+  currentUrl: string,
+): string | null {
+  if (!linkHeader) return null;
+  let baseOrigin: string;
+  try {
+    baseOrigin = new URL(apiBaseUrl).origin;
+  } catch {
+    return null;
+  }
+  for (const part of linkHeader.split(",")) {
+    const match = /<([^>]+)>;\s*rel="next"/.exec(part);
+    if (!match?.[1]) continue;
+    let nextUrl: URL;
+    try {
+      nextUrl = new URL(match[1], currentUrl);
+    } catch {
+      return null;
+    }
+    if ((nextUrl.protocol !== "https:" && nextUrl.protocol !== "http:") || nextUrl.origin !== baseOrigin) {
+      return null;
+    }
+    return nextUrl.toString();
+  }
+  return null;
+}
+
+function isStrictAncestorCompare(compare: GitHubCompareResponse): boolean {
+  return (
+    compare.status === "ahead" &&
+    typeof compare.behind_by === "number" &&
+    compare.behind_by === 0 &&
+    typeof compare.ahead_by === "number" &&
+    compare.ahead_by > 0
+  );
+}
+
 async function fetchGitHubJson<T>(
   fetchImpl: typeof globalThis.fetch,
   url: string,
   token: string | undefined,
   label: string,
-): Promise<{ status: number; data?: T }> {
+): Promise<{ status: number; data?: T; headers: Headers }> {
   const response = await fetchImpl(url, { headers: githubHeaders(token) });
   if (!response.ok) {
     await response.body?.cancel().catch(() => {});
-    return { status: response.status };
+    return { status: response.status, headers: response.headers };
   }
   const text = await readBoundedText(response, MAX_API_JSON_BYTES);
   try {
-    return { status: response.status, data: JSON.parse(text) as T };
+    return { status: response.status, data: JSON.parse(text) as T, headers: response.headers };
   } catch {
     throw new Error(`GitHub API returned invalid JSON for ${label}`);
   }
@@ -875,33 +946,32 @@ export async function collectGitHubCiIncident(options: CollectGitHubCiIncidentOp
   );
 
   // 2. Fetch failed jobs and bounded log tails.
-  let jobsRes = runAttempt > 1
-    ? await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
-        fetchImpl,
-        `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/attempts/${runAttempt}/jobs?per_page=100`,
-        token,
-        "workflow run attempt jobs",
-      )
-    : await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
-        fetchImpl,
-        `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/jobs?per_page=100`,
-        token,
-        "workflow run jobs",
-      );
+  type JobsPage = { total_count?: number; jobs?: GitHubJob[] };
+  const runsUrl = `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}`;
+  let jobsUrl = runAttempt > 1 ? `${runsUrl}/attempts/${runAttempt}/jobs?per_page=100` : `${runsUrl}/jobs?per_page=100`;
+  let jobsRes = await fetchGitHubJson<JobsPage>(fetchImpl, jobsUrl, token, "workflow run jobs");
+  let incomplete = false;
   if (runAttempt > 1 && jobsRes.status === 404) {
-    jobsRes = await fetchGitHubJson<{ jobs?: GitHubJob[] }>(
-      fetchImpl,
-      `${apiBaseUrl}/repos/${repository}/actions/runs/${runId}/jobs?per_page=100`,
-      token,
-      "workflow run jobs",
-    );
+    incomplete = true;
+    jobsUrl = `${runsUrl}/jobs?per_page=100`;
+    jobsRes = await fetchGitHubJson<JobsPage>(fetchImpl, jobsUrl, token, "workflow run jobs");
   }
-  if (!jobsRes.data) {
+  if (!Array.isArray(jobsRes.data?.jobs)) {
     throw new Error(`Failed to fetch jobs for workflow run ${runId} (HTTP ${jobsRes.status})`);
   }
-  const rawFailedJobs = (jobsRes.data.jobs ?? [])
-    .filter((job) => typeof job.conclusion === "string" && FAILED_CONCLUSIONS.has(job.conclusion))
-    .slice(0, maxFailedJobs);
+  const allJobs = [...jobsRes.data.jobs];
+  const total = jobsRes.data.total_count;
+  for (let page = 2; total !== undefined && allJobs.length < total && page <= 10; page++) {
+    const next = await fetchGitHubJson<JobsPage>(fetchImpl, `${jobsUrl}&page=${page}`, token, "workflow run jobs");
+    if (!Array.isArray(next.data?.jobs) || !next.data.jobs.length || next.data.total_count !== total) break;
+    allJobs.push(...next.data.jobs);
+  }
+  const failures = allJobs.filter(job => typeof job.conclusion === "string" && FAILED_CONCLUSIONS.has(job.conclusion));
+  const names = [...new Set(failures.map(job => sanitizeTextForJson(job.name || "", MAX_SHORT_TEXT)))];
+  incomplete ||= total !== allJobs.length || new Set(allJobs.map(job => job.id)).size !== allJobs.length ||
+    failures.length === 0 || names.length > 100 || names.some(name => !name) ||
+    failures.some(job => job.name !== sanitizeTextForJson(job.name || "", MAX_SHORT_TEXT));
+  const rawFailedJobs = failures.slice(0, maxFailedJobs);
 
   const failedJobs: CiFailedJob[] = [];
   for (const job of rawFailedJobs) {
@@ -920,67 +990,129 @@ export async function collectGitHubCiIncident(options: CollectGitHubCiIncidentOp
     });
   }
 
-  // 3. Find last green run SHA on the same branch & workflow.
+  // 3. Find the most recent preceding successful run on the same workflow, branch,
+  // and event whose head SHA is proven to be a strict Git ancestor of headSha.
+  // Fail closed (lastGreenSha = null) whenever chronology, metadata, or ancestry
+  // cannot be proven.
   let lastGreenSha: string | null = null;
-  const greenUrl = typeof run.workflow_id === "number" && Number.isSafeInteger(run.workflow_id) && run.workflow_id > 0
-    ? `${apiBaseUrl}/repos/${repository}/actions/workflows/${run.workflow_id}/runs?branch=${encodeURIComponent(branch)}&status=success&per_page=20`
-    : `${apiBaseUrl}/repos/${repository}/actions/runs?branch=${encodeURIComponent(branch)}&status=success&per_page=20`;
-  const greenRes = await fetchGitHubJson<{ workflow_runs?: GitHubWorkflowRun[] }>(
-    fetchImpl,
-    greenUrl,
-    token,
-    "previous green runs",
-  );
-  if (greenRes.data?.workflow_runs) {
-    const runCreatedMs = run.created_at ? Date.parse(run.created_at) : Number.NaN;
-    const candidates = greenRes.data.workflow_runs.filter((candidate) => {
-      if (candidate.conclusion !== "success") return false;
-      if (typeof candidate.head_sha !== "string" || !SHA_PATTERN.test(candidate.head_sha)) return false;
-      if (candidate.head_sha.toLowerCase() === headSha) return false;
-      if (typeof run.workflow_id !== "number") {
-        const sameWorkflow =
-          (candidate.path && candidate.path === workflowPath) ||
-          (candidate.name && candidate.name === workflowName);
-        if (!sameWorkflow) return false;
-      }
-      return true;
+  let matchedCompare: GitHubCompareResponse | undefined;
+  const runEvent = typeof run.event === "string" ? run.event.trim() : "";
+  const runCreatedMs = typeof run.created_at === "string" ? Date.parse(run.created_at) : Number.NaN;
+  const hasWorkflowId =
+    typeof run.workflow_id === "number" && Number.isSafeInteger(run.workflow_id) && run.workflow_id > 0;
+  const expectedHeadRepo = (
+    typeof run.head_repository?.full_name === "string" && run.head_repository.full_name.trim()
+      ? run.head_repository.full_name.trim()
+      : repository
+  ).toLowerCase();
+
+  if (runEvent && Number.isFinite(runCreatedMs)) {
+    const createdCutoff = new Date(Math.ceil(runCreatedMs / 1000) * 1000)
+      .toISOString()
+      .replace(/\.\d{3}Z$/, "Z");
+    const query = new URLSearchParams({
+      branch,
+      event: runEvent,
+      status: "success",
+      created: `<=${createdCutoff}`,
+      per_page: "100",
     });
-    const priorCandidate = candidates.find((candidate) => {
-      if (typeof candidate.id === "number" && candidate.id < runId) return true;
-      if (Number.isFinite(runCreatedMs) && candidate.created_at) {
-        const candidateMs = Date.parse(candidate.created_at);
-        if (Number.isFinite(candidateMs) && candidateMs <= runCreatedMs) return true;
+    const basePath = hasWorkflowId
+      ? `${apiBaseUrl}/repos/${repository}/actions/workflows/${run.workflow_id}/runs`
+      : `${apiBaseUrl}/repos/${repository}/actions/runs`;
+    let nextUrl: string | null = `${basePath}?${query.toString()}`;
+    const checkedShas = new Set<string>();
+    let compareProbes = 0;
+
+    for (let page = 0; page < MAX_GREEN_RUN_PAGES && nextUrl && !lastGreenSha; page += 1) {
+      const currentUrl = nextUrl;
+      const greenRes = await fetchGitHubJson<{ workflow_runs?: GitHubWorkflowRun[] }>(
+        fetchImpl,
+        currentUrl,
+        token,
+        "previous green runs",
+      );
+      if (!greenRes.data || !Array.isArray(greenRes.data.workflow_runs)) break;
+
+      const pageCandidates: Array<{ id: number; sha: string; createdMs: number }> = [];
+      for (const candidate of greenRes.data.workflow_runs) {
+        if (!candidate || typeof candidate !== "object") continue;
+        if (typeof candidate.id !== "number" || !Number.isSafeInteger(candidate.id) || candidate.id >= runId) {
+          continue;
+        }
+        if (candidate.status !== "completed" || candidate.conclusion !== "success") continue;
+        if (candidate.event !== runEvent) continue;
+        if (candidate.head_branch !== branch) continue;
+        if (candidate.head_repository !== undefined) {
+          const candidateRepo =
+            typeof candidate.head_repository?.full_name === "string"
+              ? candidate.head_repository.full_name.trim().toLowerCase()
+              : "";
+          if (candidateRepo !== expectedHeadRepo) continue;
+        }
+        if (hasWorkflowId) {
+          if (candidate.workflow_id !== undefined && candidate.workflow_id !== run.workflow_id) continue;
+        } else {
+          const sameWorkflow = run.path
+            ? candidate.path === workflowPath
+            : (candidate.path && candidate.path === workflowPath) ||
+              (candidate.name && candidate.name === workflowName);
+          if (!sameWorkflow) continue;
+        }
+        if (typeof candidate.head_sha !== "string" || !SHA_PATTERN.test(candidate.head_sha)) continue;
+        const candidateSha = candidate.head_sha.toLowerCase();
+        if (candidateSha === headSha) continue;
+        const candidateCreatedMs =
+          typeof candidate.created_at === "string" ? Date.parse(candidate.created_at) : Number.NaN;
+        if (!Number.isFinite(candidateCreatedMs) || candidateCreatedMs > runCreatedMs) continue;
+        pageCandidates.push({ id: candidate.id, sha: candidateSha, createdMs: candidateCreatedMs });
       }
-      return false;
-    });
-    const chosen = priorCandidate ?? candidates[0];
-    if (chosen?.head_sha) lastGreenSha = chosen.head_sha.toLowerCase();
+
+      pageCandidates.sort((a, b) => b.createdMs - a.createdMs || b.id - a.id);
+
+      for (const candidate of pageCandidates) {
+        if (checkedShas.has(candidate.sha)) continue;
+        if (compareProbes >= MAX_COMPARE_PROBES) break;
+        checkedShas.add(candidate.sha);
+        compareProbes += 1;
+
+        const compareRes = await fetchGitHubJson<GitHubCompareResponse>(
+          fetchImpl,
+          `${apiBaseUrl}/repos/${repository}/compare/${candidate.sha}...${headSha}`,
+          token,
+          "commit compare",
+        );
+        if (compareRes.data && isStrictAncestorCompare(compareRes.data)) {
+          lastGreenSha = candidate.sha;
+          matchedCompare = compareRes.data;
+          break;
+        }
+      }
+
+      if (lastGreenSha || compareProbes >= MAX_COMPARE_PROBES || greenRes.data.workflow_runs.length === 0) {
+        break;
+      }
+      nextUrl = parseSameOriginNextLink(greenRes.headers.get("link"), apiBaseUrl, currentUrl);
+    }
   }
 
-  // 4. Compare commits between lastGreenSha and headSha to collect suspect commits & PR numbers.
+  // 4. Collect suspect commits & PR numbers from the verified compare response,
+  // or fall back to head_commit when no preceding green run could be proven.
   const suspectCommits: CiSuspectCommit[] = [];
-  if (lastGreenSha && lastGreenSha !== headSha) {
-    const compareRes = await fetchGitHubJson<{ commits?: GitHubCompareCommit[] }>(
-      fetchImpl,
-      `${apiBaseUrl}/repos/${repository}/compare/${lastGreenSha}...${headSha}`,
-      token,
-      "commit compare",
-    );
-    if (compareRes.data?.commits) {
-      const commits = compareRes.data.commits.slice(-maxSuspectCommits);
-      for (const item of commits) {
-        if (typeof item.sha !== "string" || !SHA_PATTERN.test(item.sha)) continue;
-        const firstLine = (item.commit?.message ?? "").split(/\r?\n/, 1)[0] ?? "";
-        const subject = sanitizeTextForJson(firstLine || "(no commit message)", MAX_SHORT_TEXT);
-        const prNumber = extractPrNumber(subject);
-        suspectCommits.push(
-          prNumber !== undefined
-            ? { sha: item.sha.toLowerCase(), subject, prNumber }
-            : { sha: item.sha.toLowerCase(), subject },
-        );
-      }
+  if (lastGreenSha && matchedCompare?.commits) {
+    const commits = matchedCompare.commits.slice(-maxSuspectCommits);
+    for (const item of commits) {
+      if (typeof item.sha !== "string" || !SHA_PATTERN.test(item.sha)) continue;
+      const firstLine = (item.commit?.message ?? "").split(/\r?\n/, 1)[0] ?? "";
+      const subject = sanitizeTextForJson(firstLine || "(no commit message)", MAX_SHORT_TEXT);
+      const prNumber = extractPrNumber(subject);
+      suspectCommits.push(
+        prNumber !== undefined
+          ? { sha: item.sha.toLowerCase(), subject, prNumber }
+          : { sha: item.sha.toLowerCase(), subject },
+      );
     }
-  } else if (run.head_commit?.id && SHA_PATTERN.test(run.head_commit.id)) {
+  } else if (!lastGreenSha && run.head_commit?.id && SHA_PATTERN.test(run.head_commit.id)) {
     const firstLine = (run.head_commit.message ?? "").split(/\r?\n/, 1)[0] ?? "";
     const subject = sanitizeTextForJson(firstLine || "(no commit message)", MAX_SHORT_TEXT);
     const prNumber = extractPrNumber(subject);
@@ -1001,6 +1133,8 @@ export async function collectGitHubCiIncident(options: CollectGitHubCiIncidentOp
     runId,
     runAttempt,
     runUrl,
+    ...(incomplete ? {recoveryEvidenceIncomplete: true as const} : {}),
+    ...(failures.length > maxFailedJobs ? { recoveryJobNames: names.filter(Boolean).slice(0,100) } : {}),
     failedJobs,
     suspectCommits,
     createdAt: options.createdAt ?? run.created_at ?? new Date().toISOString(),

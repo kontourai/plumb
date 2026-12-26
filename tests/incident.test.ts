@@ -193,10 +193,13 @@ test("collectGitHubCiIncident collects run, failed jobs, cross-origin redirected
           name: "CI",
           path: ".github/workflows/ci.yml",
           workflow_id: 99,
+          event: "push",
           head_branch: "main",
           head_sha: "DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+          head_repository: { full_name: "kontourai/station" },
           run_attempt: 2,
           html_url: "https://github.com/kontourai/station/actions/runs/500",
+          status: "completed",
           conclusion: "failure",
           created_at: "2026-12-25T12:00:00Z",
         }),
@@ -256,14 +259,19 @@ test("collectGitHubCiIncident collects run, failed jobs, cross-origin redirected
 
     if (
       url ===
-      "https://api.github.test/repos/kontourai/station/actions/workflows/99/runs?branch=main&status=success&per_page=20"
+      "https://api.github.test/repos/kontourai/station/actions/workflows/99/runs?branch=main&event=push&status=success&created=%3C%3D2026-12-25T12%3A00%3A00Z&per_page=100"
     ) {
       return new Response(
         JSON.stringify({
           workflow_runs: [
             {
               id: 490,
+              workflow_id: 99,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/station" },
               head_sha: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+              status: "completed",
               conclusion: "success",
               created_at: "2026-12-25T11:00:00Z",
             },
@@ -279,6 +287,9 @@ test("collectGitHubCiIncident collects run, failed jobs, cross-origin redirected
     ) {
       return new Response(
         JSON.stringify({
+          status: "ahead",
+          ahead_by: 2,
+          behind_by: 0,
           commits: [
             {
               sha: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -345,9 +356,11 @@ test("collectGitHubCiIncident falls back to head_commit when no prior green run 
           name: "Nightly",
           path: ".github/workflows/nightly.yml",
           workflow_id: 5,
+          event: "schedule",
           head_branch: "main",
           head_sha: "1234567890abcdef1234567890abcdef12345678",
           run_attempt: 1,
+          created_at: "2026-12-25T05:00:00Z",
           html_url: "https://github.com/kontourai/plumb/actions/runs/10",
           head_commit: {
             id: "1234567890abcdef1234567890abcdef12345678",
@@ -502,10 +515,12 @@ test("collectGitHubCiIncident surfaces failing step errors past 8 KB of GitHub A
           name: "Source verification",
           path: ".github/workflows/ci.yml",
           workflow_id: 42,
+          event: "push",
           head_branch: "main",
           head_sha: "d875d6bcf70df086dab42206b52c738702c003b8",
           run_attempt: 1,
           html_url: "https://github.com/kontourai/station/actions/runs/51733793244",
+          status: "completed",
           conclusion: "failure",
           created_at: "2026-12-25T05:42:11Z",
         }),
@@ -576,4 +591,411 @@ test("collectGitHubCiIncident surfaces failing step errors past 8 KB of GitHub A
   const redirectReq = requests.find((req) => req.url.startsWith("https://pipelines.actions.githubusercontent.test/"));
   assert.ok(redirectReq, "cross-origin redirect log URL should be fetched");
   assert.equal(redirectReq.auth, null, "Authorization header must be stripped on cross-origin redirect");
+});
+
+test("collectGitHubCiIncident skips future runs, wrong events/branches/status/repos, and non-ancestors across pagination to find the actual preceding green push", async () => {
+  const failedSha = "4c14c54382795f00152724a87c9d415af9b32be0";
+  const futureSha = "58cd0c83604fedb8c95e7634c2aa34a8bc2443f4";
+  const divergedSha = "1111111111111111111111111111111111111111";
+  const behindSha = "2222222222222222222222222222222222222222";
+  const realPrevGreenSha = "dd8b3d2cec36749c42cb0ec7c1bd21d20208fe99";
+
+  const requestedUrls: string[] = [];
+  const mockFetch: typeof globalThis.fetch = async (input) => {
+    const url = String(input);
+    requestedUrls.push(url);
+
+    if (url === "https://api.github.test/repos/kontourai/station/actions/runs/51626178506") {
+      return new Response(
+        JSON.stringify({
+          id: 51626178506,
+          name: "Source verification",
+          path: ".github/workflows/ci.yml",
+          workflow_id: 344177106,
+          event: "push",
+          head_branch: "main",
+          head_sha: failedSha,
+          head_repository: { full_name: "kontourai/station" },
+          run_attempt: 1,
+          html_url: "https://github.com/kontourai/station/actions/runs/51626178506",
+          status: "completed",
+          conclusion: "failure",
+          created_at: "2026-12-24T16:36:12Z",
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === "https://api.github.test/repos/kontourai/station/actions/runs/51626178506/jobs?per_page=100") {
+      return new Response(JSON.stringify({ jobs: [] }), { status: 200 });
+    }
+
+    if (
+      url ===
+      "https://api.github.test/repos/kontourai/station/actions/workflows/344177106/runs?branch=main&event=push&status=success&created=%3C%3D2026-12-24T16%3A36%3A12Z&per_page=100"
+    ) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            // Future run (should never be picked or compared).
+            {
+              id: 51863172434,
+              workflow_id: 344177106,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/station" },
+              head_sha: futureSha,
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-25T23:18:28Z",
+            },
+            // Wrong event (pull_request / workflow_dispatch).
+            {
+              id: 51626000001,
+              workflow_id: 344177106,
+              event: "pull_request",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/station" },
+              head_sha: "3333333333333333333333333333333333333333",
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-24T16:35:00Z",
+            },
+            {
+              id: 51626000002,
+              workflow_id: 344177106,
+              event: "workflow_dispatch",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/station" },
+              head_sha: "4444444444444444444444444444444444444444",
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-24T16:34:00Z",
+            },
+            // Wrong branch.
+            {
+              id: 51626000003,
+              workflow_id: 344177106,
+              event: "push",
+              head_branch: "release",
+              head_repository: { full_name: "kontourai/station" },
+              head_sha: "5555555555555555555555555555555555555555",
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-24T16:33:00Z",
+            },
+            // Fork repository push on a branch also named main.
+            {
+              id: 51626000004,
+              workflow_id: 344177106,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "attacker/station" },
+              head_sha: "6666666666666666666666666666666666666666",
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-24T16:32:00Z",
+            },
+            // Incomplete status.
+            {
+              id: 51626000005,
+              workflow_id: 344177106,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/station" },
+              head_sha: "7777777777777777777777777777777777777777",
+              status: "in_progress",
+              conclusion: "success",
+              created_at: "2026-12-24T16:31:00Z",
+            },
+            // Preceding push whose commit diverged (not an ancestor of failedSha).
+            {
+              id: 51625000000,
+              workflow_id: 344177106,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/station" },
+              head_sha: divergedSha,
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-24T16:25:00Z",
+            },
+          ],
+        }),
+        {
+          status: 200,
+          headers: {
+            link: '<https://api.github.test/repos/kontourai/station/actions/workflows/344177106/runs?branch=main&event=push&status=success&created=%3C%3D2026-12-24T16%3A36%3A12Z&per_page=100&page=2>; rel="next"',
+          },
+        },
+      );
+    }
+
+    if (
+      url ===
+      "https://api.github.test/repos/kontourai/station/actions/workflows/344177106/runs?branch=main&event=push&status=success&created=%3C%3D2026-12-24T16%3A36%3A12Z&per_page=100&page=2"
+    ) {
+      return new Response(
+        JSON.stringify({
+          workflow_runs: [
+            // Preceding timestamp/id but Git history says failedSha is behind it -> reject.
+            {
+              id: 51624000000,
+              workflow_id: 344177106,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/station" },
+              head_sha: behindSha,
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-24T16:20:00Z",
+            },
+            // Actual preceding successful main push.
+            {
+              id: 51622438209,
+              workflow_id: 344177106,
+              event: "push",
+              head_branch: "main",
+              head_repository: { full_name: "kontourai/station" },
+              head_sha: realPrevGreenSha,
+              status: "completed",
+              conclusion: "success",
+              created_at: "2026-12-24T16:13:46Z",
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+
+    if (url === `https://api.github.test/repos/kontourai/station/compare/${divergedSha}...${failedSha}`) {
+      return new Response(JSON.stringify({ status: "diverged", ahead_by: 2, behind_by: 1, commits: [] }), {
+        status: 200,
+      });
+    }
+
+    if (url === `https://api.github.test/repos/kontourai/station/compare/${behindSha}...${failedSha}`) {
+      return new Response(JSON.stringify({ status: "behind", ahead_by: 0, behind_by: 3, commits: [] }), {
+        status: 200,
+      });
+    }
+
+    if (url === `https://api.github.test/repos/kontourai/station/compare/${realPrevGreenSha}...${failedSha}`) {
+      return new Response(
+        JSON.stringify({
+          status: "ahead",
+          ahead_by: 2,
+          behind_by: 0,
+          commits: [
+            {
+              sha: "6233ae5d44def3a3cf57f2d1b762f1d8c5a635cf",
+              commit: { message: "fix(chat): keep files as long as their chat (#7028)" },
+            },
+            {
+              sha: failedSha,
+              commit: { message: "test(gallery): clean up without the page (#7008)" },
+            },
+          ],
+        }),
+        { status: 200 },
+      );
+    }
+
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const incident = await collectGitHubCiIncident({
+    repository: "kontourai/station",
+    runId: 51626178506,
+    apiBaseUrl: "https://api.github.test",
+    fetch: mockFetch,
+  });
+
+  assert.equal(incident.lastGreenSha, realPrevGreenSha);
+  assert.equal(incident.episodeKey, "kontourai/station:main:.github/workflows/ci.yml:dd8b3d2cec36");
+  assert.deepEqual(incident.suspectCommits, [
+    {
+      sha: "6233ae5d44def3a3cf57f2d1b762f1d8c5a635cf",
+      subject: "fix(chat): keep files as long as their chat (#7028)",
+      prNumber: 7028,
+    },
+    {
+      sha: failedSha,
+      subject: "test(gallery): clean up without the page (#7008)",
+      prNumber: 7008,
+    },
+  ]);
+  assert.equal(
+    requestedUrls.some((url) => url.includes(futureSha)),
+    false,
+    "future SHA must be filtered out before any compare request",
+  );
+});
+
+test("collectGitHubCiIncident fails closed to lastGreenSha=null when only future, unprovable, or cross-origin paginated green runs exist", async () => {
+  const failedSha = "4c14c54382795f00152724a87c9d415af9b32be0";
+
+  // Case 1: Only future green runs + cross-origin Link header (must not follow off-origin).
+  const case1Urls: string[] = [];
+  const case1 = await collectGitHubCiIncident({
+    repository: "kontourai/station",
+    runId: 51626178506,
+    token: "test",
+    apiBaseUrl: "https://api.github.test",
+    fetch: async (input) => {
+      const url = String(input);
+      case1Urls.push(url);
+      if (url.endsWith("/actions/runs/51626178506")) {
+        return new Response(
+          JSON.stringify({
+            id: 51626178506,
+            name: "Source verification",
+            path: ".github/workflows/ci.yml",
+            workflow_id: 344177106,
+            event: "push",
+            head_branch: "main",
+            head_sha: failedSha,
+            run_attempt: 1,
+            created_at: "2026-12-24T16:36:12Z",
+            head_commit: { id: failedSha, message: "test(gallery): clean up without the page (#7008)" },
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/actions/runs/51626178506/jobs?per_page=100")) {
+        return new Response(JSON.stringify({ jobs: [] }), { status: 200 });
+      }
+      if (url.includes("/workflows/344177106/runs?")) {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 51863172434,
+                workflow_id: 344177106,
+                event: "push",
+                head_branch: "main",
+                head_sha: "58cd0c83604fedb8c95e7634c2aa34a8bc2443f4",
+                status: "completed",
+                conclusion: "success",
+                created_at: "2026-12-25T23:18:28Z",
+              },
+            ],
+          }),
+          {
+            status: 200,
+            headers: { link: '<https://evil.test/steal-token?page=2>; rel="next"' },
+          },
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  assert.equal(case1.lastGreenSha, null);
+  assert.equal(case1.suspectCommits.length, 1);
+  assert.equal(case1.suspectCommits[0]!.prNumber, 7008);
+  assert.equal(case1Urls.some((url) => url.includes("evil.test")), false);
+
+  // Case 2: Preceding run exists, but compare API returns 404 (ancestry unprovable).
+  const case2 = await collectGitHubCiIncident({
+    repository: "kontourai/station",
+    runId: 500,
+    apiBaseUrl: "https://api.github.test",
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.endsWith("/actions/runs/500")) {
+        return new Response(
+          JSON.stringify({
+            id: 500,
+            name: "CI",
+            path: ".github/workflows/ci.yml",
+            workflow_id: 1,
+            event: "push",
+            head_branch: "main",
+            head_sha: failedSha,
+            created_at: "2026-12-24T16:36:12Z",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/actions/runs/500/jobs?per_page=100")) {
+        return new Response(JSON.stringify({ jobs: [] }), { status: 200 });
+      }
+      if (url.includes("/workflows/1/runs?")) {
+        return new Response(
+          JSON.stringify({
+            workflow_runs: [
+              {
+                id: 499,
+                workflow_id: 1,
+                event: "push",
+                head_branch: "main",
+                head_sha: "dd8b3d2cec36749c42cb0ec7c1bd21d20208fe99",
+                status: "completed",
+                conclusion: "success",
+                created_at: "2026-12-24T16:00:00Z",
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.includes("/compare/")) {
+        return new Response("Not Found", { status: 404 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  assert.equal(case2.lastGreenSha, null);
+
+  // Case 3: Failed run omits event -> event parity unprovable -> fail closed without querying runs.
+  let runsQueried = false;
+  const case3 = await collectGitHubCiIncident({
+    repository: "kontourai/station",
+    runId: 501,
+    apiBaseUrl: "https://api.github.test",
+    fetch: async (input) => {
+      const url = String(input);
+      if (url.endsWith("/actions/runs/501")) {
+        return new Response(
+          JSON.stringify({
+            id: 501,
+            name: "CI",
+            path: ".github/workflows/ci.yml",
+            workflow_id: 1,
+            head_branch: "main",
+            head_sha: failedSha,
+            created_at: "2026-12-24T16:36:12Z",
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.endsWith("/actions/runs/501/jobs?per_page=100")) {
+        return new Response(JSON.stringify({ jobs: [] }), { status: 200 });
+      }
+      if (url.includes("/runs?")) {
+        runsQueried = true;
+        return new Response(JSON.stringify({ workflow_runs: [] }), { status: 200 });
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    },
+  });
+  assert.equal(case3.lastGreenSha, null);
+  assert.equal(runsQueried, false);
+});
+
+test("paginated failures remain recovery requirements beyond the log cap", async () => {
+  const jobs = Array.from({length:101},(_,i)=>({id:i+1,name:"job-"+i,conclusion:i<21 || i===100?"failure":"success"}));
+  const read = async (short: boolean) => collectGitHubCiIncident({
+    repository:"kontourai/station",runId:500,maxLogTailBytes:0,fetch:async input=>{
+      const url = String(input);
+      if (url.endsWith("/actions/runs/500")) return Response.json({head_branch:"main",head_sha:"a".repeat(40),path:".github/workflows/ci.yml"});
+      if (url.includes("/jobs?")) return Response.json({total_count:jobs.length,jobs:url.includes("page=2") ? (short?[]:jobs.slice(100)) : jobs.slice(0,100)});
+      throw Error(url);
+    }
+  });
+  const packet=await read(false);
+  assert.equal(packet.failedJobs.length,20);
+  assert.equal(Reflect.get(packet,"recoveryJobNames")?.length,22);
+  assert.ok(Reflect.get(packet,"recoveryJobNames")?.includes("job-100"));
+  assert.equal(Reflect.get(await read(true),"recoveryEvidenceIncomplete"),true);
 });
