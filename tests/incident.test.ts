@@ -395,6 +395,21 @@ test("collectGitHubCiIncident falls back to head_commit when no prior green run 
   ]);
 });
 
+test("a generic runner exit preserves the Node TAP assertion above its test summary", () => {
+  const assertion = "# AssertionError [ERR_ASSERTION]: additional regression";
+  const log = [
+    "##[group]Run node --test additional.test.mjs",
+    "2026-12-26T01:14:40.4654390Z " + assertion,
+    ...Array.from({ length: 34 }, (_, i) => "# summary " + i),
+    "##[error]Process completed with exit code 1.",
+    "Post job cleanup.",
+  ].join("\n");
+  const excerpt = extractFailedLogExcerpt(log, 256);
+  assert.ok(excerpt.includes(assertion));
+  assert.ok(Buffer.byteLength(excerpt) <= 256);
+  assert.ok(!extractFailedLogExcerpt(log.replace("# summary 0\n", "##[group]Run next step\n"), 4096).includes(assertion));
+});
+
 test("extractFailedLogExcerpt prioritizes the failing GitHub Actions step over trailing post-job cleanup", () => {
   const preContext = Array.from(
     { length: 25 },

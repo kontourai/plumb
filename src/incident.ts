@@ -313,7 +313,12 @@ export function extractFailedLogExcerpt(rawLog: string, maxBytes: number): strin
   let anchorErrorIndex = lastErrorIndex;
   if (isGenericExitCodeErrorLine(workStripped[lastErrorIndex]!)) {
     const lookbackFloor = Math.max(stepStart, lastErrorIndex - MAX_ANCHOR_ERROR_LOOKBACK_LINES);
+    // Node's TAP reporter writes assertions as comments. Its summary can
+    // push the actual error out of the footer's context window.
     for (let i = lastErrorIndex - 1; i >= lookbackFloor; i -= 1) {
+      if (anchorErrorIndex === lastErrorIndex && /^#\s+AssertionError(?: \[ERR_ASSERTION\])?:/.test(workStripped[i]!)) {
+        anchorErrorIndex = i;
+      }
       if (isGhaErrorLine(workStripped[i]!) && !isGenericExitCodeErrorLine(workStripped[i]!)) {
         anchorErrorIndex = i;
         break;

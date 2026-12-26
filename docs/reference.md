@@ -302,6 +302,9 @@ import {
   `Cleaning up orphan processes`), prioritizing the last `##[error]` region
   with preceding context through the end of the failing step, and falling back
   to the trailing `maxBytes` when no GitHub Actions markers are present.
+  For a generic process exit, the preceding 60 lines of the same step are
+  searched for a specific Actions error, then a Node TAP assertion. Longer
+  summaries can still require opening the raw job log.
 - `collectGitHubCiIncident({ repository, runId, token?, fetch?, apiBaseUrl?, maxLogTailBytes? })`:
   collects workflow run metadata, failed jobs/steps, streaming bounded log
   excerpts via `extractFailedLogExcerpt` over a bounded sliding window (without
